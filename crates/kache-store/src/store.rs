@@ -39,6 +39,25 @@ impl ImportedPrediction<'_> {
     }
 }
 
+/// Why a put declined to register an entry without treating it as an error.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StorePutSkip {
+    #[default]
+    None,
+    MaxEntries,
+    MaxEntryBytes,
+}
+
+impl StorePutSkip {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::MaxEntries => "limit-max-entries",
+            Self::MaxEntryBytes => "limit-max-entry-bytes",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StorePutResult {
     pub output_blobs: u32,
@@ -59,6 +78,10 @@ pub struct StorePutResult {
     /// Flushing the entry to disk before the store returns. Zero under
     /// deferred durability unless the caller adds its own flush.
     pub durability: Duration,
+    /// Number of `BEGIN IMMEDIATE` retries caused by index write contention.
+    pub lock_retries: u32,
+    /// Usage-limit refusal; no entry or blob reference was committed.
+    pub skip: StorePutSkip,
 }
 
 /// An entry whose remote bytes and declared artifact hashes were verified in
@@ -76,12 +99,21 @@ impl StorePutResult {
         self.output_blobs > 0 && self.duplicate_blobs == self.output_blobs
     }
 
+    pub fn is_skipped(self) -> bool {
+        self.skip != StorePutSkip::None
+    }
+
+    /// Event skip reason for a usage-limit refusal, empty when none.
+    pub fn skip_reason(self) -> &'static str {
+        self.skip.as_str()
+    }
+
     /// Run an index write for this entry, charging its time to `index` and
     /// its `BEGIN IMMEDIATE` waits to `lock_wait`.
     pub fn time_index<T>(&mut self, write: impl FnOnce() -> T) -> T {
         let writing = PutPart::start();
         let written = write();
-        writing.end(&mut self.index, &mut self.lock_wait);
+        writing.end(&mut self.index, &mut self.lock_wait, &mut self.lock_retries);
         written
     }
 
@@ -90,7 +122,11 @@ impl StorePutResult {
     pub fn time_durability<T>(&mut self, flush: impl FnOnce() -> T) -> T {
         let flushing = PutPart::start();
         let flushed = flush();
-        flushing.end(&mut self.durability, &mut self.lock_wait);
+        flushing.end(
+            &mut self.durability,
+            &mut self.lock_wait,
+            &mut self.lock_retries,
+        );
         flushed
     }
 }
@@ -99,6 +135,8 @@ thread_local! {
     /// This thread's total wait for the index write lock, so a put can
     /// charge the waits inside each of its parts to `lock_wait`.
     static WRITER_LOCK_WAIT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    /// This thread's count of index write-lock retries.
+    static WRITER_LOCK_RETRIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn writer_lock_wait() -> Duration {
@@ -109,12 +147,21 @@ fn charge_writer_lock_wait(waited: Duration) {
     WRITER_LOCK_WAIT.with(|total| total.set(total.get() + waited));
 }
 
+fn writer_lock_retries() -> u32 {
+    WRITER_LOCK_RETRIES.with(std::cell::Cell::get)
+}
+
+fn charge_writer_lock_retry() {
+    WRITER_LOCK_RETRIES.with(|total| total.set(total.get().saturating_add(1)));
+}
+
 /// The start of one timed part of a put. The part's time leaves out the
 /// index write lock waits inside it; [`Self::end`] charges those to
 /// `lock_wait` instead.
 struct PutPart {
     started: std::time::Instant,
     lock_wait_before: Duration,
+    lock_retries_before: u32,
 }
 
 impl PutPart {
@@ -122,13 +169,15 @@ impl PutPart {
         Self {
             started: std::time::Instant::now(),
             lock_wait_before: writer_lock_wait(),
+            lock_retries_before: writer_lock_retries(),
         }
     }
 
-    fn end(self, part: &mut Duration, lock_wait: &mut Duration) {
+    fn end(self, part: &mut Duration, lock_wait: &mut Duration, lock_retries: &mut u32) {
         let waited = writer_lock_wait().saturating_sub(self.lock_wait_before);
         *part += self.started.elapsed().saturating_sub(waited);
         *lock_wait += waited;
+        *lock_retries += writer_lock_retries().saturating_sub(self.lock_retries_before);
     }
 }
 
@@ -136,6 +185,18 @@ impl PutPart {
 /// content-addressed copy. Best-effort.
 fn set_blob_readonly(blob: &Path) {
     let _ = set_blob_readonly_checked(blob);
+}
+
+/// Account for the ingest path that published a new blob.
+fn record_published_ingest(ingest: StoreIngest, size_bytes: u64) {
+    match ingest {
+        StoreIngest::Reflink => crate::opcounts::record_store_reflinked(size_bytes),
+        StoreIngest::Hardlink => crate::opcounts::record_store_hardlinked(size_bytes),
+        StoreIngest::Copy(reason) => {
+            crate::opcounts::record_store_copied(size_bytes);
+            record_store_copy_reason(reason, size_bytes);
+        }
+    }
 }
 
 /// Bound retained descriptors during the optimistic durability pass.
@@ -2332,10 +2393,31 @@ fn compute_content_hash(files: &[CachedFile]) -> String {
 
 const STORE_OPEN_MAX_ATTEMPTS: u32 = 6;
 const STORE_OPEN_RETRY_DELAYS_MS: [u64; 5] = [25, 50, 100, 200, 250];
-/// How many times a compile store tries to open an index write transaction
-/// when that lock is busy. Each attempt waits out the production
-/// `busy_timeout` (5s). A lock that stays taken still fails the put.
-const COMPILE_STORE_LOCK_ATTEMPTS: u32 = 3;
+
+/// Default SQLite `busy_timeout` for the writer connection.
+pub const DEFAULT_INDEX_BUSY_TIMEOUT_MS: u64 = 5000;
+/// Default attempts at `BEGIN IMMEDIATE` while the write lock stays busy.
+pub const DEFAULT_INDEX_LOCK_ATTEMPTS: u32 = 3;
+/// Default base delay between write-lock retries.
+pub const DEFAULT_INDEX_LOCK_BACKOFF_MS: u64 = 20;
+const MAX_INDEX_LOCK_BACKOFF_MS: u64 = 1000;
+
+static LOCK_RETRY_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Exponential backoff with jitter for a busy index write lock. `attempt` is
+/// the 1-based failed attempt that triggered the wait.
+fn lock_retry_backoff_ms(base_ms: u64, attempt: u32) -> u64 {
+    if base_ms == 0 {
+        return 0;
+    }
+    let shift = attempt.saturating_sub(1).min(10);
+    let capped = base_ms
+        .saturating_mul(1u64 << shift)
+        .min(MAX_INDEX_LOCK_BACKOFF_MS);
+    let span = capped / 2 + 1;
+    let nonce = LOCK_RETRY_NONCE.fetch_add(1, Ordering::Relaxed);
+    capped - (nonce % span)
+}
 
 fn sqlite_open_retry_delay(attempt: u32) -> Duration {
     let idx = attempt.saturating_sub(1) as usize;
@@ -2390,14 +2472,14 @@ fn persist_wal_side_files(db: &Connection) -> rusqlite::Result<()> {
 /// would otherwise hold at its largest size.
 const INDEX_WAL_SIZE_LIMIT_BYTES: i64 = 16 * 1024 * 1024;
 
-fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
+fn initialize_db(db: &Connection, mode: IndexMode, busy_timeout_ms: u64) -> rusqlite::Result<()> {
     persist_wal_side_files(db)?;
     db.pragma_update(None, "journal_mode", "WAL")?;
     db.pragma_update(None, "journal_size_limit", INDEX_WAL_SIZE_LIMIT_BYTES)?;
     db.pragma_update(None, "synchronous", mode.resolve().pragma_value())?;
-    // Let concurrent writers retry for up to 5 s instead of failing immediately
-    // with SQLITE_BUSY -- critical when 300+ wrapper processes hit the DB in parallel.
-    db.pragma_update(None, "busy_timeout", "5000")?;
+    // Let concurrent writers wait for the lock instead of failing immediately
+    // with SQLITE_BUSY; the configured timeout is the per-attempt wait.
+    db.pragma_update(None, "busy_timeout", busy_timeout_ms as i64)?;
 
     // Every statement below is a no-op on a current index, yet each one still
     // opens a write transaction, so every wrapper process queued behind
@@ -2767,14 +2849,24 @@ pub fn open_index_db_reporting_recovery(
     db_path: &Path,
     mode: IndexMode,
 ) -> Result<(Connection, bool)> {
-    match try_open_index_db(db_path, mode) {
+    open_index_db_reporting_recovery_with_timeout(db_path, mode, DEFAULT_INDEX_BUSY_TIMEOUT_MS)
+}
+
+fn open_index_db_reporting_recovery_with_timeout(
+    db_path: &Path,
+    mode: IndexMode,
+    busy_timeout_ms: u64,
+) -> Result<(Connection, bool)> {
+    match try_open_index_db(db_path, mode, busy_timeout_ms) {
         Ok(db) => Ok((db, false)),
         // The index is a derived, rebuildable cache — the blobs plus each
         // entry's meta.json are the source of truth — so a corrupt index must
         // not brick every command (the #412 report: macOS + Linux writing one
         // WAL index on a shared home dir left it SQLITE_CORRUPT, and every
         // command then hard-failed). Recover under a lock (#415).
-        Err(err) if is_corruption_error(&err) => recover_corrupt_index(db_path, mode, &err),
+        Err(err) if is_corruption_error(&err) => {
+            recover_corrupt_index(db_path, mode, busy_timeout_ms, &err)
+        }
         Err(err) => Err(err.into()),
     }
 }
@@ -2796,6 +2888,7 @@ pub fn open_index_db_reporting_recovery(
 fn recover_corrupt_index(
     db_path: &Path,
     mode: IndexMode,
+    busy_timeout_ms: u64,
     err: &SqlError,
 ) -> Result<(Connection, bool)> {
     // OS file lock, released automatically when the handle drops / the process
@@ -2804,7 +2897,7 @@ fn recover_corrupt_index(
     let _lock = acquire_index_recovery_lock(db_path);
 
     // Re-check under the lock: a peer may have healed it while we waited.
-    match try_open_index_db(db_path, mode) {
+    match try_open_index_db(db_path, mode, busy_timeout_ms) {
         Ok(db) => return Ok((db, false)),
         Err(e) if is_corruption_error(&e) => {} // still corrupt: we heal it
         Err(e) => return Err(e.into()),
@@ -2818,7 +2911,7 @@ fn recover_corrupt_index(
         "index database is corrupt ({err}); quarantined it and recreated an empty index. \
          Rebuilding the entry rows from the store; run `kache doctor` to inspect."
     );
-    let db = try_open_index_db(db_path, mode)
+    let db = try_open_index_db(db_path, mode, busy_timeout_ms)
         .map_err(anyhow::Error::from)
         .with_context(|| {
             format!(
@@ -2847,12 +2940,16 @@ fn acquire_index_recovery_lock(db_path: &Path) -> Option<fs::File> {
 /// Open the index DB, retrying only *transient* open failures. Returns the raw
 /// [`SqlError`] so [`open_index_db`] can distinguish corruption (which it
 /// self-heals) from a genuine failure.
-fn try_open_index_db(db_path: &Path, mode: IndexMode) -> std::result::Result<Connection, SqlError> {
+fn try_open_index_db(
+    db_path: &Path,
+    mode: IndexMode,
+    busy_timeout_ms: u64,
+) -> std::result::Result<Connection, SqlError> {
     let mut last_error: Option<SqlError> = None;
 
     for attempt in 1..=STORE_OPEN_MAX_ATTEMPTS {
         match Connection::open(db_path).and_then(|db| {
-            initialize_db(&db, mode)?;
+            initialize_db(&db, mode, busy_timeout_ms)?;
             Ok(db)
         }) {
             Ok(db) => return Ok(db),
@@ -3161,8 +3258,12 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             .with_context(|| format!("creating store directory {}", store_dir.display()))?;
 
         let db_path = config.index_db_path();
-        let (db, recovered) = open_index_db_reporting_recovery(&db_path, config.index_mode)
-            .with_context(|| index_open_failure_context(&db_path))?;
+        let (db, recovered) = open_index_db_reporting_recovery_with_timeout(
+            &db_path,
+            config.index_mode,
+            config.index_busy_timeout_ms,
+        )
+        .with_context(|| index_open_failure_context(&db_path))?;
 
         let store = Self {
             policy: std::marker::PhantomData,
@@ -3400,7 +3501,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             }
             self.db.execute_batch("COMMIT")
         })();
-        let _ = self.db.busy_timeout(std::time::Duration::from_millis(5000));
+        let _ = self.db.busy_timeout(std::time::Duration::from_millis(
+            self.config.index_busy_timeout_ms,
+        ));
         if let Err(error) = written {
             let _ = self.db.execute_batch("ROLLBACK");
             tracing::debug!("restored file hashes not memoised (index busy): {error}");
@@ -3866,6 +3969,39 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     ) -> Result<StorePutResult> {
         self.refuse_write("store an entry")?;
         let entry_dir = self.entry_dir(cache_key);
+        let mut put_result = StorePutResult::default();
+
+        // Usage limits checked before any staging or blob publication, so a
+        // store at capacity refuses cheaply and leaves no orphan blobs.
+        if self.config.max_entries > 0 {
+            let count: i64 = self.db.query_row(
+                "SELECT count(*) FROM entries WHERE committed = 1",
+                [],
+                |row| row.get(0),
+            )?;
+            let existing: i64 = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE cache_key = ?1)",
+                params![cache_key],
+                |row| row.get(0),
+            )?;
+            if count.max(0) as u64 >= self.config.max_entries && existing == 0 {
+                put_result.skip = StorePutSkip::MaxEntries;
+                return Ok(put_result);
+            }
+        }
+        if self.config.max_entry_bytes > 0 {
+            let mut declared = 0u64;
+            for (source_path, store_name) in output_files {
+                let len = fs::metadata(source_path)
+                    .map(|meta| meta.len())
+                    .with_context(|| format!("stating compiler output for {store_name}"))?;
+                declared = declared.saturating_add(len);
+                if declared > self.config.max_entry_bytes {
+                    put_result.skip = StorePutSkip::MaxEntryBytes;
+                    return Ok(put_result);
+                }
+            }
+        }
 
         // Phase 1: stage every output into a private snapshot and hash the
         // bytes that snapshot holds before any committed entry can reference
@@ -3883,7 +4019,6 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let mut cached_files = Vec::new();
         let mut sources: Vec<(PathBuf, bool)> = Vec::new();
         let mut seen_output_blobs = std::collections::HashSet::new();
-        let mut put_result = StorePutResult::default();
         let mut total_size = 0u64;
         for (source_path, store_name) in output_files {
             // Every writer funnels through here, and the index checks over
@@ -3926,7 +4061,11 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 PutSource::HeldWhileWaiting => SourceHandle::held(source_path),
                 PutSource::Snapshot => None,
             };
-            opening.end(&mut put_result.stage, &mut put_result.lock_wait);
+            opening.end(
+                &mut put_result.stage,
+                &mut put_result.lock_wait,
+                &mut put_result.lock_retries,
+            );
             let StagedOutput {
                 staged,
                 ingest,
@@ -3957,7 +4096,11 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
 
             let publishing = PutPart::start();
             self.publish_staged_blob(&staged, ingest, &hash, size)?;
-            publishing.end(&mut put_result.publish, &mut put_result.lock_wait);
+            publishing.end(
+                &mut put_result.publish,
+                &mut put_result.lock_wait,
+                &mut put_result.lock_retries,
+            );
 
             cached_files.push(CachedFile {
                 name: store_name.clone(),
@@ -3966,6 +4109,12 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 executable,
             });
             sources.push((source_path.clone(), use_source_hardlink));
+        }
+        // Authoritative size check after staging: the live outputs may have
+        // grown since the pre-check.
+        if self.config.max_entry_bytes > 0 && total_size > self.config.max_entry_bytes {
+            put_result.skip = StorePutSkip::MaxEntryBytes;
+            return Ok(put_result);
         }
 
         let content_hash = compute_content_hash(&cached_files);
@@ -4000,6 +4149,32 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let meta_json =
             serde_json::to_string_pretty(&meta).context("serializing entry metadata")?;
         let meta_path = entry_dir.join("meta.json");
+        let durable = self.durable_writes();
+
+        // Prepare the expensive part of meta.json (write + optional fsync)
+        // before taking the write lock. The temp file is hidden; the rename
+        // into place still happens under the lock (#670).
+        fs::create_dir_all(&entry_dir).context("creating entry directory")?;
+        let meta_temp =
+            crate::atomic::prepare_atomic_temp(&meta_path, meta_json.as_bytes(), durable)
+                .context("writing entry metadata")?;
+        // Common-case race recovery happens before the lock: if a concurrent
+        // removal unlinked a blob between Phase 1 and now, re-materialize it
+        // while other writers are not blocked.
+        for (file, (source, use_source_hardlink)) in meta.files.iter().zip(sources.iter()) {
+            let blob = self.blob_path(&file.hash);
+            if blob.is_file() {
+                // Reused blobs keep the store's read-only seal invariant.
+                set_blob_readonly(&blob);
+            } else {
+                self.rematerialize_and_verify(
+                    source,
+                    &file.hash,
+                    &file.name,
+                    *use_source_hardlink,
+                )?;
+            }
+        }
 
         // Phase 2: register the entry and all of its blob references in a single
         // transaction. Entries stay pending until a verified flush completes.
@@ -4024,6 +4199,32 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // busy_timeout window.
         let indexing = PutPart::start();
         let tx = self.begin_immediate_writer()?;
+        // Authoritative capacity check under the write lock: two puts that
+        // both passed the pre-check must not both grow the store past the cap.
+        if self.config.max_entries > 0 {
+            let existing: i64 = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE cache_key = ?1)",
+                params![cache_key],
+                |row| row.get(0),
+            )?;
+            if existing == 0 {
+                let count: i64 = tx.query_row(
+                    "SELECT count(*) FROM entries WHERE committed = 1",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if count.max(0) as u64 >= self.config.max_entries {
+                    drop(tx);
+                    put_result.skip = StorePutSkip::MaxEntries;
+                    indexing.end(
+                        &mut put_result.index,
+                        &mut put_result.lock_wait,
+                        &mut put_result.lock_retries,
+                    );
+                    return Ok(put_result);
+                }
+            }
+        }
         // A prior generation of this cache_key may still hold blob
         // references, most commonly a stranded row whose removal was
         // refused (#276) and that this put is about to overwrite via
@@ -4049,10 +4250,20 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             // Race guard: the INSERT/UPDATE above holds the write lock, and
             // `remove_entry` only unlinks a blob while holding that same lock,
             // so a concurrent reclaim cannot interleave here. If a remove
-            // unlinked this blob between Phase 1 and now, re-materialize it
+            // unlinked this blob since the pre-lock check, re-materialize it
             // before we commit a reference to it — and verify the digest,
             // since the re-ingest reads the LIVE source (review finding #3).
-            self.rematerialize_and_verify(source, &file.hash, &file.name, *use_source_hardlink)?;
+            let blob = self.blob_path(&file.hash);
+            if blob.is_file() {
+                set_blob_readonly(&blob);
+            } else {
+                self.rematerialize_and_verify(
+                    source,
+                    &file.hash,
+                    &file.name,
+                    *use_source_hardlink,
+                )?;
+            }
         }
         record_entry_blobs(&tx, cache_key, &meta.files)?;
         // The write lock is held from the statements above (record_entry_blobs
@@ -4065,16 +4276,31 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // no reader — locked or not — can ever observe a truncated or
         // partially written meta.json, and the rename's parent-directory
         // fsync makes the new name durable alongside the contents.
-        fs::create_dir_all(&entry_dir).context("creating entry directory")?;
-        let durable = self.durable_writes();
-        crate::atomic::atomic_replace_deferrable(&meta_path, meta_json.as_bytes(), durable)
-            .context("writing entry metadata")?;
+        match meta_temp.commit(&meta_path) {
+            Ok(()) => {}
+            Err(first_err) => {
+                // A concurrent removal can reclaim the entry directory or our
+                // hidden temp while it was written outside the lock. Recreate
+                // both under the write lock and retry the rename once.
+                fs::create_dir_all(&entry_dir).context("creating entry directory")?;
+                let retry =
+                    crate::atomic::prepare_atomic_temp(&meta_path, meta_json.as_bytes(), durable)
+                        .context("writing entry metadata")?;
+                retry
+                    .commit(&meta_path)
+                    .with_context(|| format!("committing entry metadata after {first_err:#}"))?;
+            }
+        }
         tx.execute(
             "INSERT OR REPLACE INTO entries (cache_key, crate_name, crate_type, profile, num_features, size, content_hash, compile_time_ms, key_schema, committed, durable, compile_time_backfilled, rustc_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, 1, ?11)",
             params![cache_key, crate_name, crate_type_str, profile, num_features, total_size as i64, content_hash, compile_time_ms as i64, kache_format::CACHE_KEY_VERSION, false, meta.rustc_version],
         )?;
         tx.commit()?;
-        indexing.end(&mut put_result.index, &mut put_result.lock_wait);
+        indexing.end(
+            &mut put_result.index,
+            &mut put_result.lock_wait,
+            &mut put_result.lock_retries,
+        );
         put_result.time_durability(|| self.finish_strict_durability(cache_key))?;
 
         // Both ingest phases may hardlink a compiler output to the immutable
@@ -5003,14 +5229,22 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 );
             }
         };
-        staging.end(&mut timings.stage, &mut timings.lock_wait);
+        staging.end(
+            &mut timings.stage,
+            &mut timings.lock_wait,
+            &mut timings.lock_retries,
+        );
         after_stage(path, &staged);
         let hashing = PutPart::start();
         let hashed = match source {
             Some(source) => source.hash(size),
             None => crate::file_hash::hash_file(&staged),
         };
-        hashing.end(&mut timings.hash, &mut timings.lock_wait);
+        hashing.end(
+            &mut timings.hash,
+            &mut timings.lock_wait,
+            &mut timings.lock_retries,
+        );
         match hashed {
             Ok(hash) => Ok(StagedOutput {
                 staged,
@@ -5211,10 +5445,47 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     ) -> Result<bool> {
         let blob = self.blob_path(hash);
         if blob.is_file() {
+            // Reusing a blob an older writer sealed narrower still seals it.
+            set_blob_readonly(&blob);
             Self::discard_staged_blob(staged);
             return Ok(false);
         }
         before_write_lock();
+        // Unix: `link(2)` publishes the content-addressed name without the
+        // SQLite write lock. It never overwrites, so a concurrent publisher
+        // keeps its inode and this put reports the duplicate. A removal may
+        // unlink the blob again before registration; the registration
+        // transaction rechecks and re-materializes under the write lock.
+        #[cfg(unix)]
+        {
+            if let Some(parent) = blob.parent() {
+                fs::create_dir_all(parent).context("creating blob shard directory")?;
+            }
+            match fs::hard_link(staged, &blob) {
+                Ok(()) => {
+                    Self::discard_staged_blob(staged);
+                    set_blob_readonly(&blob);
+                    if self.durable_writes() {
+                        let _ = crate::atomic::fsync_dir(blob.parent().unwrap());
+                    }
+                    record_published_ingest(ingest, size_bytes);
+                    return Ok(true);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if blob.is_file() {
+                        Self::discard_staged_blob(staged);
+                        return Ok(false);
+                    }
+                    // Destination exists but is not a blob file (e.g. a
+                    // directory): fall through so the locked rename reports
+                    // the real error.
+                }
+                Err(_) => {
+                    // Cross-device or unsupported link: fall back to the
+                    // locked rename path.
+                }
+            }
+        }
         let outcome = self.publish_staged_blob_with(
             staged,
             &blob,
@@ -5227,14 +5498,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if self.durable_writes() {
             let _ = crate::atomic::fsync_dir(blob.parent().unwrap());
         }
-        match ingest {
-            StoreIngest::Reflink => crate::opcounts::record_store_reflinked(size_bytes),
-            StoreIngest::Hardlink => crate::opcounts::record_store_hardlinked(size_bytes),
-            StoreIngest::Copy(reason) => {
-                crate::opcounts::record_store_copied(size_bytes);
-                record_store_copy_reason(reason, size_bytes);
-            }
-        }
+        record_published_ingest(ingest, size_bytes);
         Ok(true)
     }
 
@@ -5482,6 +5746,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// window. A lock that stays taken still fails the put.
     fn begin_immediate_writer(&self) -> Result<rusqlite::Transaction<'_>> {
         let started = std::time::Instant::now();
+        let attempts = self.config.index_lock_attempts.max(1);
         let mut attempt = 1u32;
         loop {
             match rusqlite::Transaction::new_unchecked(
@@ -5494,11 +5759,18 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 }
                 Err(err) => {
                     let err = anyhow::Error::from(err);
-                    if attempt < COMPILE_STORE_LOCK_ATTEMPTS && is_sqlite_contention(&err) {
+                    if attempt < attempts && is_sqlite_contention(&err) {
+                        charge_writer_lock_retry();
+                        let delay_ms =
+                            lock_retry_backoff_ms(self.config.index_lock_backoff_ms, attempt);
                         tracing::debug!(
                             attempt,
+                            delay_ms,
                             "retrying a compile-store index write after lock contention: {err:#}"
                         );
+                        if delay_ms > 0 {
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                        }
                         attempt += 1;
                         continue;
                     }

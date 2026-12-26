@@ -122,6 +122,7 @@ pub struct BuildEvent {
     /// 29 = Cargo launch metadata on attributed compiler events.
     /// 30 = store parts, and the rustc time before and after the store.
     /// 31 = key fields that hold a checkout path.
+    /// 32 = store write-lock retries.
     #[serde(default)]
     pub schema: u32,
     /// Build session this event belongs to (kunobi-ninja/kache#583 P0.5).
@@ -189,6 +190,9 @@ pub struct BuildEvent {
     /// Other store phases exclude this time. Schema 30.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub store_lock_wait_ms: u64,
+    /// Number of retries after SQLite write-lock contention. Schema 32.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub store_lock_retries: u32,
     /// Part of `store_ms`: flushing the entry to disk (ms). Under deferred
     /// durability the wrapper flushes after the put unless the daemon will.
     /// Schema 30.
@@ -531,6 +535,10 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventResult {
@@ -709,6 +717,7 @@ impl BuildEvent {
             store_publish_ms: 0,
             store_index_ms: 0,
             store_lock_wait_ms: 0,
+            store_lock_retries: 0,
             store_durability_ms: 0,
             post_store_ms: 0,
             incremental_seed: String::new(),

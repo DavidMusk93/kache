@@ -4316,6 +4316,11 @@ fn test_config(dir: &Path) -> Config {
         upload_spool_max_jobs: 65_536,
         deferred_durability: false,
         index_mode: IndexMode::default(),
+        index_busy_timeout_ms: 5000,
+        index_lock_attempts: 3,
+        index_lock_backoff_ms: 20,
+        max_entries: 0,
+        max_entry_bytes: 0,
     }
 }
 
@@ -5216,7 +5221,12 @@ fn is_corruption_error_flags_a_non_sqlite_file() {
     let dir = tempfile::tempdir().unwrap();
     let garbage = dir.path().join("garbage.db");
     fs::write(&garbage, b"definitely not a sqlite database").unwrap();
-    let err = try_open_index_db(&garbage, IndexMode::default()).unwrap_err();
+    let err = try_open_index_db(
+        &garbage,
+        IndexMode::default(),
+        DEFAULT_INDEX_BUSY_TIMEOUT_MS,
+    )
+    .unwrap_err();
     assert!(
         is_corruption_error(&err),
         "a non-sqlite file must classify as corruption: {err}"
@@ -5225,7 +5235,12 @@ fn is_corruption_error_flags_a_non_sqlite_file() {
     // A transient open failure (missing parent → CannotOpen) is NOT
     // corruption and must not be self-healed.
     let missing = dir.path().join("missing").join("index.db");
-    let err = try_open_index_db(&missing, IndexMode::default()).unwrap_err();
+    let err = try_open_index_db(
+        &missing,
+        IndexMode::default(),
+        DEFAULT_INDEX_BUSY_TIMEOUT_MS,
+    )
+    .unwrap_err();
     assert!(!is_corruption_error(&err));
 }
 
@@ -5602,12 +5617,30 @@ fn recover_corrupt_index_reuses_a_peer_healed_db_without_requarantine() {
     // A corruption-shaped error to pass in (as the original open would have).
     let garbage = dir.path().join("garbage.db");
     fs::write(&garbage, b"not a sqlite database").unwrap();
-    let err = try_open_index_db(&garbage, IndexMode::default()).unwrap_err();
+    let err = try_open_index_db(
+        &garbage,
+        IndexMode::default(),
+        DEFAULT_INDEX_BUSY_TIMEOUT_MS,
+    )
+    .unwrap_err();
 
     // The peer's freshly-healed, valid empty index now lives at db_path.
-    drop(try_open_index_db(&db_path, IndexMode::default()).unwrap());
+    drop(
+        try_open_index_db(
+            &db_path,
+            IndexMode::default(),
+            DEFAULT_INDEX_BUSY_TIMEOUT_MS,
+        )
+        .unwrap(),
+    );
 
-    let (db, recovered) = recover_corrupt_index(&db_path, IndexMode::default(), &err).unwrap();
+    let (db, recovered) = recover_corrupt_index(
+        &db_path,
+        IndexMode::default(),
+        DEFAULT_INDEX_BUSY_TIMEOUT_MS,
+        &err,
+    )
+    .unwrap();
     let count: i64 = db
         .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))
         .unwrap();
@@ -5910,7 +5943,8 @@ fn put_waits_out_an_index_writer_and_still_stores() {
         "",
     );
     committer.join().unwrap();
-    stored.expect("put waits out the index writer");
+    let put = stored.expect("put waits out the index writer");
+    assert_eq!(put.lock_retries, 2, "both lock retries are reported");
     assert_eq!(
         COMPILE_STORE_REFUSALS.load(Ordering::SeqCst),
         2,
@@ -8527,6 +8561,99 @@ fn test_store_remove_entry() {
     store.remove_entry("rem1").unwrap();
     assert!(!store.contains("rem1"));
     assert_eq!(store.entry_count().unwrap(), 0);
+}
+
+/// A configured entry cap refuses new keys without publishing blobs, while an
+/// overwrite of a key already inside the cap still succeeds.
+#[test]
+fn max_entries_skips_new_keys_and_allows_existing_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.max_entries = 1;
+    let store = Store::open(&config).unwrap();
+    put_one_blob_entry(&store, dir.path(), "one");
+
+    let output = dir.path().join("two.rlib");
+    std::fs::write(&output, b"two").unwrap();
+    let skipped = store
+        .put(
+            "two",
+            "c2",
+            &["lib".into()],
+            &[],
+            "",
+            "dev",
+            &[(output, "lib.rlib".into())],
+            "",
+            "",
+        )
+        .unwrap();
+    assert!(skipped.is_skipped());
+    assert_eq!(skipped.skip, StorePutSkip::MaxEntries);
+    assert_eq!(skipped.skip_reason(), "limit-max-entries");
+    assert!(!store.contains("two"));
+    assert_eq!(store.entry_count().unwrap(), 1);
+    let blobs: i64 = store
+        .db
+        .query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(blobs, 1, "a skipped put publishes no blob");
+
+    let replaced = dir.path().join("one-again.rlib");
+    std::fs::write(&replaced, b"one").unwrap();
+    let overwritten = store
+        .put(
+            "one",
+            "c1",
+            &["lib".into()],
+            &[],
+            "",
+            "dev",
+            &[(replaced, "lib.rlib".into())],
+            "",
+            "",
+        )
+        .unwrap();
+    assert!(
+        !overwritten.is_skipped(),
+        "an existing key is not capped out"
+    );
+    assert_eq!(store.entry_count().unwrap(), 1);
+}
+
+/// A configured per-entry byte cap refuses oversized entries before staging
+/// and commits neither a row nor a blob.
+#[test]
+fn max_entry_bytes_skips_oversized_entries_without_publishing_blobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.max_entry_bytes = 8;
+    let store = Store::open(&config).unwrap();
+    let output = dir.path().join("big.rlib");
+    std::fs::write(&output, b"0123456789").unwrap();
+    let skipped = store
+        .put(
+            "big",
+            "big_crate",
+            &["lib".into()],
+            &[],
+            "",
+            "dev",
+            &[(output, "lib.rlib".into())],
+            "",
+            "",
+        )
+        .unwrap();
+    assert!(skipped.is_skipped());
+    assert_eq!(skipped.skip, StorePutSkip::MaxEntryBytes);
+    assert_eq!(skipped.skip_reason(), "limit-max-entry-bytes");
+    assert!(!store.contains("big"));
+    assert_eq!(store.entry_count().unwrap(), 0);
+    let blobs: i64 = store
+        .db
+        .query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(blobs, 0);
 }
 
 /// Put `key` with one blob.
@@ -18382,9 +18509,12 @@ fn store_put_times_each_part_of_a_new_entry() {
 fn a_put_part_charges_index_lock_waits_to_lock_wait_only() {
     let mut part = Duration::ZERO;
     let mut lock_wait = Duration::from_millis(1);
+    let mut lock_retries = 0;
     let timed = PutPart::start();
     charge_writer_lock_wait(Duration::from_secs(60));
-    timed.end(&mut part, &mut lock_wait);
+    charge_writer_lock_retry();
+    timed.end(&mut part, &mut lock_wait, &mut lock_retries);
     assert_eq!(lock_wait, Duration::from_millis(60_001));
+    assert_eq!(lock_retries, 1);
     assert!(part < Duration::from_secs(60), "{part:?}");
 }

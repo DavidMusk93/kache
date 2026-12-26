@@ -1364,6 +1364,19 @@ pub struct EventStats {
     pub total_lookup_ms: u64,
     pub total_restore_ms: u64,
     pub total_store_ms: u64,
+    /// Store phase breakdown, summed over events that stored an entry.
+    pub total_store_stage_ms: u64,
+    pub total_store_hash_ms: u64,
+    pub total_store_publish_ms: u64,
+    pub total_store_index_ms: u64,
+    pub total_store_lock_wait_ms: u64,
+    pub total_store_durability_ms: u64,
+    pub total_post_store_ms: u64,
+    /// SQLite write-lock retries across every store index write.
+    pub store_lock_retries: u64,
+    /// Compiles whose store was refused by a configured usage limit.
+    pub store_limit_entries_skips: usize,
+    pub store_limit_entry_bytes_skips: usize,
     /// Process start to wrapper entry, summed over cacheable outcomes.
     pub total_startup_ms: u64,
     /// Dep-info pre-pass time (inside `total_key_ms`) and spawn count.
@@ -1503,6 +1516,21 @@ pub fn compute_stats_onto(mut stats: EventStats, events: &[BuildEvent]) -> Event
         stats.total_lookup_ms += event.lookup_ms;
         stats.total_restore_ms += event.restore_ms;
         stats.total_store_ms += event.store_ms;
+        stats.total_store_stage_ms += event.store_stage_ms;
+        stats.total_store_hash_ms += event.store_hash_ms;
+        stats.total_store_publish_ms += event.store_publish_ms;
+        stats.total_store_index_ms += event.store_index_ms;
+        stats.total_store_lock_wait_ms += event.store_lock_wait_ms;
+        stats.total_store_durability_ms += event.store_durability_ms;
+        stats.total_post_store_ms += event.post_store_ms;
+        stats.store_lock_retries += u64::from(event.store_lock_retries);
+        if event.result == EventResult::Skipped {
+            match event.skip_reason.as_str() {
+                "limit-max-entries" => stats.store_limit_entries_skips += 1,
+                "limit-max-entry-bytes" => stats.store_limit_entry_bytes_skips += 1,
+                _ => {}
+            }
+        }
         stats.total_startup_ms += event.startup_ms;
         stats.total_dep_info_ms += event.dep_info_ms;
         stats.total_dep_info_runs += u64::from(event.dep_info_runs);
@@ -1717,6 +1745,7 @@ mod tests {
             store_publish_ms: 0,
             store_index_ms: 0,
             store_lock_wait_ms: 0,
+            store_lock_retries: 0,
             store_durability_ms: 0,
             post_store_ms: 0,
             incremental_seed: String::new(),
@@ -2127,6 +2156,42 @@ mod tests {
         for (field, value) in fields.into_iter().zip(1..) {
             assert_eq!(measured[field], value, "{field}: {measured}");
         }
+    }
+
+    /// Store concurrency and usage-limit metrics aggregate across events.
+    #[test]
+    fn store_concurrency_and_limit_metrics_aggregate() {
+        let mut entries = test_event("a", EventResult::Skipped, 5, 5, 10, "k1");
+        entries.skip_reason = "limit-max-entries".to_string();
+        let mut bytes = test_event("b", EventResult::Skipped, 5, 5, 10, "k2");
+        bytes.skip_reason = "limit-max-entry-bytes".to_string();
+        let mut miss = test_event("c", EventResult::Miss, 20, 20, 10, "k3");
+        miss.store_stage_ms = 3;
+        miss.store_hash_ms = 4;
+        miss.store_publish_ms = 5;
+        miss.store_index_ms = 6;
+        miss.store_lock_wait_ms = 7;
+        miss.store_lock_retries = 2;
+        miss.store_durability_ms = 8;
+        miss.post_store_ms = 9;
+
+        let stats = compute_stats(&[entries, bytes, miss]);
+        assert_eq!(stats.store_limit_entries_skips, 1);
+        assert_eq!(stats.store_limit_entry_bytes_skips, 1);
+        assert_eq!(stats.misses, 3, "keyed limit skips remain misses");
+        assert_eq!(stats.store_lock_retries, 2);
+        assert_eq!(
+            [
+                stats.total_store_stage_ms,
+                stats.total_store_hash_ms,
+                stats.total_store_publish_ms,
+                stats.total_store_index_ms,
+                stats.total_store_lock_wait_ms,
+                stats.total_store_durability_ms,
+                stats.total_post_store_ms,
+            ],
+            [3, 4, 5, 6, 7, 8, 9]
+        );
     }
 
     /// Schema 31: the checkout-path fields read back, and stay off the line

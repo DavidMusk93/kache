@@ -128,6 +128,11 @@ mod tests {
             upload_spool_max_jobs: 128,
             deferred_durability: false,
             index_mode: Default::default(),
+            index_busy_timeout_ms: 5000,
+            index_lock_attempts: 3,
+            index_lock_backoff_ms: 20,
+            max_entries: 0,
+            max_entry_bytes: 0,
         })
         .unwrap();
         let files: Vec<_> = ["foo.wasm", "foo.rmeta", "foo.d", "foo.pdb"]

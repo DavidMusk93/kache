@@ -454,6 +454,11 @@ pub struct ReportSummary {
     /// build instead of warming up.
     #[serde(default)]
     pub store_failures: usize,
+    /// Compiles whose store was refused by a configured usage limit.
+    #[serde(default)]
+    pub store_limit_entries_skips: usize,
+    #[serde(default)]
+    pub store_limit_entry_bytes_skips: usize,
     #[serde(default)]
     pub fallbacks: usize,
     pub total_duration_ms: u64,
@@ -524,6 +529,24 @@ pub struct TimingBreakdown {
     pub total_restore_ms: u64,
     #[serde(default)]
     pub total_store_ms: u64,
+    /// Store phase breakdown, summed over events that stored an entry.
+    #[serde(default)]
+    pub total_store_stage_ms: u64,
+    #[serde(default)]
+    pub total_store_hash_ms: u64,
+    #[serde(default)]
+    pub total_store_publish_ms: u64,
+    #[serde(default)]
+    pub total_store_index_ms: u64,
+    #[serde(default)]
+    pub total_store_lock_wait_ms: u64,
+    #[serde(default)]
+    pub total_store_durability_ms: u64,
+    #[serde(default)]
+    pub total_post_store_ms: u64,
+    /// SQLite write-lock retries across every store index write.
+    #[serde(default)]
+    pub store_lock_retries: u64,
     /// Process start to wrapper entry, summed over cacheable crates. Zero
     /// for events written before schema 17.
     #[serde(default)]
@@ -1482,6 +1505,8 @@ pub fn generate_report_with_filter(
             probes: bypass.probes,
             skipped: bypass.skipped,
             store_failures: stats.store_failures,
+            store_limit_entries_skips: stats.store_limit_entries_skips,
+            store_limit_entry_bytes_skips: stats.store_limit_entry_bytes_skips,
             fallbacks: bypass.fallbacks,
             total_duration_ms: stats.total_elapsed_ms,
             cache_efficiency_pct: weighted.map_or(0.0, |w| (w * 10.0).round() / 10.0),
@@ -1519,6 +1544,14 @@ pub fn generate_report_with_filter(
             total_lookup_ms: stats.total_lookup_ms,
             total_restore_ms: stats.total_restore_ms,
             total_store_ms: stats.total_store_ms,
+            total_store_stage_ms: stats.total_store_stage_ms,
+            total_store_hash_ms: stats.total_store_hash_ms,
+            total_store_publish_ms: stats.total_store_publish_ms,
+            total_store_index_ms: stats.total_store_index_ms,
+            total_store_lock_wait_ms: stats.total_store_lock_wait_ms,
+            total_store_durability_ms: stats.total_store_durability_ms,
+            total_post_store_ms: stats.total_post_store_ms,
+            store_lock_retries: stats.store_lock_retries,
             total_startup_ms: stats.total_startup_ms,
             avg_startup_ms: avg_ms(stats.total_startup_ms, total_cacheable as u64),
             total_dep_info_ms: stats.total_dep_info_ms,
@@ -3630,6 +3663,47 @@ fn push_phase_rows(lines: &mut Vec<String>, t: &TimingBreakdown, total_ms: u64) 
     row("Unattributed".to_string(), t.total_unattributed_ms);
 }
 
+/// Store sub-phase rows and SQLite write-lock retry count, shown when a
+/// build stored entries.
+fn push_store_phase_rows(lines: &mut Vec<String>, t: &TimingBreakdown, total_ms: u64) {
+    if t.total_store_ms == 0 && t.store_lock_retries == 0 {
+        return;
+    }
+    let mut row = |label: &str, ms: u64| {
+        if ms > 0 {
+            lines.push(share_row(label, ms, total_ms));
+        }
+    };
+    row("&nbsp;&nbsp;of which staging", t.total_store_stage_ms);
+    row("&nbsp;&nbsp;of which hashing", t.total_store_hash_ms);
+    row(
+        "&nbsp;&nbsp;of which publishing blobs",
+        t.total_store_publish_ms,
+    );
+    row("&nbsp;&nbsp;of which index writes", t.total_store_index_ms);
+    row(
+        "&nbsp;&nbsp;of which SQLite lock wait",
+        t.total_store_lock_wait_ms,
+    );
+    row(
+        "&nbsp;&nbsp;of which durability flush",
+        t.total_store_durability_ms,
+    );
+    if t.total_post_store_ms > 0 {
+        lines.push(share_row(
+            "Post-store (upload queue, prediction, cleanup)",
+            t.total_post_store_ms,
+            total_ms,
+        ));
+    }
+    if t.store_lock_retries > 0 {
+        lines.push(format!(
+            "| &nbsp;&nbsp;SQLite write-lock retries | {} | — |",
+            t.store_lock_retries
+        ));
+    }
+}
+
 pub fn format_markdown(report: &BuildReport) -> String {
     let mut lines = Vec::new();
     let s = &report.summary;
@@ -3703,6 +3777,14 @@ pub fn format_markdown(report: &BuildReport) -> String {
             s.store_failures
         ));
     }
+    if s.store_limit_entries_skips > 0 || s.store_limit_entry_bytes_skips > 0 {
+        lines.push(format!(
+            "| Store usage-limit skips | {} (max entries: {}, max entry bytes: {}) |",
+            s.store_limit_entries_skips + s.store_limit_entry_bytes_skips,
+            s.store_limit_entries_skips,
+            s.store_limit_entry_bytes_skips
+        ));
+    }
     if s.errors > 0 {
         lines.push(format!("| Errors | {} |", s.errors));
     }
@@ -3752,6 +3834,7 @@ pub fn format_markdown(report: &BuildReport) -> String {
             total_ms,
         ));
     }
+    push_store_phase_rows(&mut lines, t, total_ms);
     lines.push(String::new());
 
     // Remote-transfer table
@@ -4440,6 +4523,25 @@ pub fn format_github(report: &BuildReport) -> String {
                 "| Miss overhead | avg {:.0} ms key + {:.0} ms lookup + {:.0} ms store |",
                 t.avg_key_ms, t.avg_lookup_ms, t.avg_store_ms
             ));
+            let mut parts = Vec::new();
+            for (label, ms) in [
+                ("staging", t.total_store_stage_ms),
+                ("hash", t.total_store_hash_ms),
+                ("publish", t.total_store_publish_ms),
+                ("index", t.total_store_index_ms),
+                ("lock wait", t.total_store_lock_wait_ms),
+                ("durability", t.total_store_durability_ms),
+            ] {
+                if ms > 0 {
+                    parts.push(format!("{label} {}", crate::term::duration_ms(ms)));
+                }
+            }
+            if t.store_lock_retries > 0 {
+                parts.push(format!("{} SQLite lock retries", t.store_lock_retries));
+            }
+            if !parts.is_empty() {
+                lines.push(format!("| Store phases | {} |", parts.join(", ")));
+            }
         }
         if s.total_crates > 0 {
             lines.push(format!(
@@ -4603,6 +4705,16 @@ pub fn format_text(report: &BuildReport) -> String {
             "Not stored",
             term::count(s.store_failures as u64),
             "compiled but not cached, so they miss again next build".into(),
+        ));
+    }
+    if s.store_limit_entries_skips > 0 || s.store_limit_entry_bytes_skips > 0 {
+        summary.push((
+            "Limit skips",
+            term::count((s.store_limit_entries_skips + s.store_limit_entry_bytes_skips) as u64),
+            format!(
+                "{} max entries, {} max entry bytes",
+                s.store_limit_entries_skips, s.store_limit_entry_bytes_skips
+            ),
         ));
     }
     if s.errors > 0 {
@@ -4787,6 +4899,26 @@ pub fn format_text(report: &BuildReport) -> String {
         if total > 0 {
             timing.push(timing_row(step, total, average, ""));
         }
+    }
+    for (label, total) in [
+        ("  store staging", t.total_store_stage_ms),
+        ("  store hash", t.total_store_hash_ms),
+        ("  store publish", t.total_store_publish_ms),
+        ("  store index", t.total_store_index_ms),
+        ("  store lock wait", t.total_store_lock_wait_ms),
+        ("  store durability", t.total_store_durability_ms),
+    ] {
+        if total > 0 {
+            timing.push(timing_row(label, total, 0.0, ""));
+        }
+    }
+    if t.store_lock_retries > 0 {
+        timing.push(vec![
+            "  store lock retries".into(),
+            term::count(t.store_lock_retries),
+            String::new(),
+            String::new(),
+        ]);
     }
     if s.total_crates > 0 {
         timing.push(timing_row(

@@ -849,10 +849,22 @@ fn flush_or_hand_off_durability(
 }
 
 fn event_result_for_store_put(put: StorePutResult) -> EventResult {
-    if put.is_full_dup() {
+    if put.is_skipped() {
+        EventResult::Skipped
+    } else if put.is_full_dup() {
         EventResult::Dup
     } else {
         EventResult::Miss
+    }
+}
+
+/// Event skip reason for a store-side refusal: a configured usage limit when
+/// the put was skipped, otherwise the admission threshold.
+fn event_skip_reason(put: StorePutResult) -> &'static str {
+    if put.is_skipped() {
+        put.skip_reason()
+    } else {
+        "admission-threshold"
     }
 }
 
@@ -1761,8 +1773,15 @@ pub(crate) fn run_nvcc_for(
                 match put {
                     Ok(put) => {
                         store_put = put;
-                        flush_or_hand_off_durability(config, &store, &cache_key, &mut store_put);
-                        maybe_enqueue_upload(config, &store, &cache_key, &crate_name, true);
+                        if !store_put.is_skipped() {
+                            flush_or_hand_off_durability(
+                                config,
+                                &store,
+                                &cache_key,
+                                &mut store_put,
+                            );
+                            maybe_enqueue_upload(config, &store, &cache_key, &crate_name, true);
+                        }
                     }
                     Err(e) => {
                         store_error = store_error_for_event(&e);
@@ -1799,7 +1818,7 @@ pub(crate) fn run_nvcc_for(
             .store_error(store_error)
             .lookup_rejection(lookup_rejection)
             .skip_reason(if event_result == EventResult::Skipped {
-                "admission-threshold"
+                event_skip_reason(store_put)
             } else {
                 ""
             })
@@ -2834,14 +2853,16 @@ fn run_cc_with_store(
                 match put {
                     Ok(result) => {
                         store_put = result;
-                        flush_or_hand_off_durability(config, store, &cache_key, &mut store_put);
-                        maybe_enqueue_upload(
-                            config,
-                            store,
-                            &cache_key,
-                            crate_name,
-                            publishes_to_remote,
-                        );
+                        if !store_put.is_skipped() {
+                            flush_or_hand_off_durability(config, store, &cache_key, &mut store_put);
+                            maybe_enqueue_upload(
+                                config,
+                                store,
+                                &cache_key,
+                                crate_name,
+                                publishes_to_remote,
+                            );
+                        }
                     }
                     Err(e) => {
                         store_error = store_error_for_event(&e);
@@ -2890,7 +2911,7 @@ fn run_cc_with_store(
             .store_error(store_error)
             .lookup_rejection(lookup_rejection)
             .skip_reason(if event_result == EventResult::Skipped {
-                "admission-threshold"
+                event_skip_reason(store_put)
             } else {
                 ""
             })
@@ -5557,25 +5578,34 @@ fn run_parsed_rustc(
     match put {
         Ok(result) => {
             store_put = result;
-            let unit = args.get_codegen_opt("metadata").unwrap_or_default();
-            let package = registry_package(args.invocation_env());
-            if let Err(e) = store_put
-                .time_index(|| store.record_entry_unit(&entry_key.key, unit, package.as_deref()))
-            {
-                tracing::debug!("recording the unit of {crate_name}'s entry failed: {e}");
+            if !store_put.is_skipped() {
+                let unit = args.get_codegen_opt("metadata").unwrap_or_default();
+                let package = registry_package(args.invocation_env());
+                if let Err(e) = store_put.time_index(|| {
+                    store.record_entry_unit(&entry_key.key, unit, package.as_deref())
+                }) {
+                    tracing::debug!("recording the unit of {crate_name}'s entry failed: {e}");
+                }
+                // A large executable just stored is the next build's restore.
+                if stores_prestage_candidate(&prepared_store.files)
+                    && let Some(output_dir) = rustc_output_dir(args)
+                    && let Some(meta) = store.stored_meta(&entry_key.key)
+                {
+                    let shared = shared_inode_loadable(
+                        args,
+                        platform::current_for(args.invocation_env()).may_share_restored_loadables(),
+                    );
+                    remember_prestaged_executables(
+                        config,
+                        compiler,
+                        args,
+                        &output_dir,
+                        shared,
+                        &meta,
+                    );
+                }
+                flush_or_hand_off_durability(config, &store, &entry_key.key, &mut store_put);
             }
-            // A large executable just stored is the next build's restore.
-            if stores_prestage_candidate(&prepared_store.files)
-                && let Some(output_dir) = rustc_output_dir(args)
-                && let Some(meta) = store.stored_meta(&entry_key.key)
-            {
-                let shared = shared_inode_loadable(
-                    args,
-                    platform::current_for(args.invocation_env()).may_share_restored_loadables(),
-                );
-                remember_prestaged_executables(config, compiler, args, &output_dir, shared, &meta);
-            }
-            flush_or_hand_off_durability(config, &store, &entry_key.key, &mut store_put);
         }
         // Name the crate, as the cc path already does: a failed store leaves that
         // unit re-compiling on every build while the aggregate hit rate barely
@@ -5597,13 +5627,15 @@ fn run_parsed_rustc(
     // 6. Queue remote publication through the shared durable upload path.
     let post_store_start = std::time::Instant::now();
     let trace_post_store = crate::phase_trace::phase("post_store");
-    maybe_enqueue_upload(
-        config,
-        &store,
-        &entry_key.key,
-        crate_name,
-        bound_checkout.is_none(),
-    );
+    if !store_put.is_skipped() {
+        maybe_enqueue_upload(
+            config,
+            &store,
+            &entry_key.key,
+            crate_name,
+            bound_checkout.is_none(),
+        );
+    }
 
     record_input_prediction(config, Some(&store), args, record_closure, &key_outputs);
 
@@ -5629,7 +5661,12 @@ fn run_parsed_rustc(
             .debug_bundle_ms(debug_bundle.as_millis() as u64)
             .post_store_ms(post_store_ms)
             .store_error(store_error)
-            .key_record(key_record),
+            .key_record(key_record)
+            .skip_reason(if event_result == EventResult::Skipped {
+                store_put.skip_reason()
+            } else {
+                ""
+            }),
     );
     print_progress(crate_name, event_result, elapsed, size);
 
@@ -10458,7 +10495,7 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
             .then(|| cache_key.to_string()),
         rebuilt_path: rebuilt.primary,
         rebuilt_paths: rebuilt.paths,
-        schema: 31,
+        schema: 32,
         cargo_command: INVOCATION_SETTINGS
             .with_borrow(|settings| settings.as_ref().and_then(|s| s.cargo_command.clone())),
         demands: crate::demand::take(),
@@ -10477,6 +10514,7 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
         store_publish_ms: store_put.publish.as_millis() as u64,
         store_index_ms: store_put.index.as_millis() as u64,
         store_lock_wait_ms: store_put.lock_wait.as_millis() as u64,
+        store_lock_retries: store_put.lock_retries,
         store_durability_ms: store_put.durability.as_millis() as u64,
         post_store_ms,
         // Phases measured outside the wrapper's own timers (schema 17): the

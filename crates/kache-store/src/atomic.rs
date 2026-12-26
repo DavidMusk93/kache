@@ -193,6 +193,73 @@ where
     )
 }
 
+/// A hidden temp file prepared beside its destination, ready to be renamed
+/// into place. Dropping it without [`Self::commit`] removes the temp file.
+pub struct PreparedTemp {
+    path: Option<std::path::PathBuf>,
+    durable: bool,
+}
+
+/// Write `bytes` to a hidden temp beside `dest_path`, flushing its contents
+/// when `durable`. The expensive write and fsync happen here, outside any
+/// caller lock; [`PreparedTemp::commit`] only renames it into place.
+pub fn prepare_atomic_temp(dest_path: &Path, bytes: &[u8], durable: bool) -> Result<PreparedTemp> {
+    let nonce = ATOMIC_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let temp_path = dest_path.with_file_name(format!(".{file_name}.{pid}.{nonce}.tmp"));
+    let res = (|| -> Result<()> {
+        fs::write(&temp_path, bytes)?;
+        if durable {
+            fsync_file(&temp_path).context("flushing temp file")?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = remove_file_robust(&temp_path);
+        return Err(e);
+    }
+    if let Ok(meta) = fs::metadata(dest_path) {
+        let _ = fs::set_permissions(&temp_path, meta.permissions());
+    }
+    Ok(PreparedTemp {
+        path: Some(temp_path),
+        durable,
+    })
+}
+
+impl PreparedTemp {
+    /// Rename the temp onto `dest_path`; sync its parent directory only when
+    /// this temp was prepared for durable writes.
+    pub fn commit(mut self, dest_path: &Path) -> Result<()> {
+        let Some(path) = self.path.take() else {
+            anyhow::bail!("prepared temp already consumed");
+        };
+        if let Err(e) = retry_transient(|| fs::rename(&path, dest_path), is_transient_rename_error)
+        {
+            let _ = remove_file_robust(&path);
+            return Err(anyhow::Error::new(e).context("atomic rename"));
+        }
+        if self.durable
+            && let Some(parent) = dest_path.parent()
+        {
+            fsync_dir(parent)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PreparedTemp {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = remove_file_robust(&path);
+        }
+    }
+}
+
 /// [`atomic_replace`] whose flush the caller may defer; see
 /// [`atomic_write_and_replace_deferrable`].
 pub fn atomic_replace_deferrable(dest_path: &Path, bytes: &[u8], durable: bool) -> Result<()> {

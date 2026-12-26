@@ -702,6 +702,8 @@ fn otel_snapshot_from_stats(config: &Config, snap: &StatsSnapshot) -> crate::ote
         store_max: snap.max_size,
         store_size: Some(snap.total_size),
         store_entries: Some(snap.entry_count as u64),
+        store_max_entries: (config.max_entries > 0).then_some(config.max_entries),
+        store_max_entry_bytes: (config.max_entry_bytes > 0).then_some(config.max_entry_bytes),
         pending_uploads: Some(snap.pending_uploads as u64),
         active_downloads: Some(snap.active_downloads as u64),
         s3_concurrency_total: snap.s3_concurrency_total as u64,

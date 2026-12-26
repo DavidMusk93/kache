@@ -37,6 +37,8 @@ pub(crate) struct OtelSnapshot {
     pub store_max: u64,
     pub store_size: Option<u64>,
     pub store_entries: Option<u64>,
+    pub store_max_entries: Option<u64>,
+    pub store_max_entry_bytes: Option<u64>,
     pub pending_uploads: Option<u64>,
     pub active_downloads: Option<u64>,
     pub s3_concurrency_total: u64,
@@ -193,6 +195,20 @@ fn metrics_for(snap: &OtelSnapshot, now: &str) -> Vec<Value> {
         "By",
         vec![as_int(snap.store_max, now, &[])],
     ));
+    if let Some(limit) = snap.store_max_entries {
+        metrics.push(gauge(
+            "kache.cache.store.entries.limit",
+            "{entry}",
+            vec![as_int(limit, now, &[])],
+        ));
+    }
+    if let Some(limit) = snap.store_max_entry_bytes {
+        metrics.push(gauge(
+            "kache.cache.store.entry_bytes.limit",
+            "By",
+            vec![as_int(limit, now, &[])],
+        ));
+    }
     if let Some(pending) = snap.pending_uploads {
         metrics.push(gauge(
             "kache.cache.uploads.pending",
@@ -630,6 +646,8 @@ mod tests {
             store_max: 50 * 1024 * 1024 * 1024,
             store_size: Some(1234),
             store_entries: Some(9),
+            store_max_entries: Some(100),
+            store_max_entry_bytes: Some(4096),
             pending_uploads: Some(2),
             active_downloads: Some(1),
             s3_concurrency_total: 16,
@@ -1065,6 +1083,8 @@ mod tests {
             "kache.cache.store.size",
             "kache.cache.store.entries",
             "kache.cache.store.max",
+            "kache.cache.store.entries.limit",
+            "kache.cache.store.entry_bytes.limit",
             "kache.cache.uploads.pending",
             "kache.cache.downloads.active",
             "kache.cache.s3.concurrency",

@@ -600,6 +600,21 @@ pub struct Config {
     /// Auto currently resolves to conservative (WAL + NORMAL). Off disables
     /// index fsync and must be selected explicitly for disposable storage.
     pub index_mode: IndexMode,
+    /// Maximum committed entries the local store admits; `0` = unlimited.
+    /// Set via `KACHE_MAX_ENTRIES` or `[cache] max_entries`.
+    pub max_entries: u64,
+    /// Maximum bytes one entry may hold; `0` = unlimited.
+    /// Set via `KACHE_MAX_ENTRY_BYTES` or `[cache] max_entry_bytes`.
+    pub max_entry_bytes: u64,
+    /// SQLite writer busy timeout in milliseconds (default 5000).
+    /// Set via `KACHE_INDEX_BUSY_TIMEOUT_MS` or `[cache] index_busy_timeout_ms`.
+    pub index_busy_timeout_ms: u64,
+    /// Attempts at `BEGIN IMMEDIATE` while the write lock stays busy (default 3).
+    /// Set via `KACHE_INDEX_LOCK_ATTEMPTS` or `[cache] index_lock_attempts`.
+    pub index_lock_attempts: u32,
+    /// Base delay between write-lock retries in milliseconds (default 20).
+    /// Set via `KACHE_INDEX_LOCK_BACKOFF_MS` or `[cache] index_lock_backoff_ms`.
+    pub index_lock_backoff_ms: u64,
     /// Hand a finished cc compile's store put to the daemon so the wrapper
     /// returns as soon as the object is written (see `daemon_publish`). On
     /// by default; `KACHE_DAEMON_PUBLISH=0` or `[cache] daemon_publish =
@@ -1140,6 +1155,16 @@ pub struct CacheFileConfig {
     pub deferred_durability: Option<bool>,
     /// Local index policy. See [`Config::index_mode`].
     pub index_mode: Option<String>,
+    /// Maximum committed store entries. See [`Config::max_entries`].
+    pub max_entries: Option<u64>,
+    /// Maximum bytes per stored entry. See [`Config::max_entry_bytes`].
+    pub max_entry_bytes: Option<u64>,
+    /// Writer busy timeout. See [`Config::index_busy_timeout_ms`].
+    pub index_busy_timeout_ms: Option<u64>,
+    /// Writer lock attempts. See [`Config::index_lock_attempts`].
+    pub index_lock_attempts: Option<u32>,
+    /// Retry backoff base. See [`Config::index_lock_backoff_ms`].
+    pub index_lock_backoff_ms: Option<u64>,
     /// Daemon hand-off toggle. See [`Config::daemon_publish`].
     pub daemon_publish: Option<bool>,
     /// Background MSVC runtime hashing. See [`Config::native_runtime_warmup`].
@@ -1641,6 +1666,11 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_OUT_DIR_ALIAS_ROOT",
     "KACHE_DEFERRED_DURABILITY",
     "KACHE_INDEX_MODE",
+    "KACHE_MAX_ENTRIES",
+    "KACHE_MAX_ENTRY_BYTES",
+    "KACHE_INDEX_BUSY_TIMEOUT_MS",
+    "KACHE_INDEX_LOCK_ATTEMPTS",
+    "KACHE_INDEX_LOCK_BACKOFF_MS",
     "KACHE_AUTO_GC",
     "KACHE_INDEX_AUTO_COMPACT",
     "KACHE_AUTO_CLEAN_ORPHANED_TARGETS",
@@ -1788,6 +1818,11 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
     ("KACHE_OUT_DIR_ALIAS_ROOT", "cache.out_dir_alias_root"),
     ("KACHE_DEFERRED_DURABILITY", "cache.deferred_durability"),
     ("KACHE_INDEX_MODE", "cache.index_mode"),
+    ("KACHE_MAX_ENTRIES", "cache.max_entries"),
+    ("KACHE_MAX_ENTRY_BYTES", "cache.max_entry_bytes"),
+    ("KACHE_INDEX_BUSY_TIMEOUT_MS", "cache.index_busy_timeout_ms"),
+    ("KACHE_INDEX_LOCK_ATTEMPTS", "cache.index_lock_attempts"),
+    ("KACHE_INDEX_LOCK_BACKOFF_MS", "cache.index_lock_backoff_ms"),
     ("KACHE_DAEMON_PUBLISH", "cache.daemon_publish"),
     ("KACHE_NATIVE_RUNTIME_WARMUP", "cache.native_runtime_warmup"),
     (
@@ -2708,6 +2743,65 @@ impl Config {
         }
         let deferred_durability = Self::deferred_durability_enabled_for(invocation, &file_config);
         let index_mode = Self::index_mode_for(invocation, &file_config);
+        let max_entries = env_or_ignored_for(invocation, "KACHE_MAX_ENTRIES", ignore_env)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_else(|| {
+                file_config
+                    .as_ref()
+                    .ok()
+                    .and_then(|c| c.cache.as_ref())
+                    .and_then(|c| c.max_entries)
+            })
+            .unwrap_or(0);
+        let max_entry_bytes = env_or_ignored_for(invocation, "KACHE_MAX_ENTRY_BYTES", ignore_env)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_else(|| {
+                file_config
+                    .as_ref()
+                    .ok()
+                    .and_then(|c| c.cache.as_ref())
+                    .and_then(|c| c.max_entry_bytes)
+            })
+            .unwrap_or(0);
+        let index_busy_timeout_ms =
+            env_or_ignored_for(invocation, "KACHE_INDEX_BUSY_TIMEOUT_MS", ignore_env)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| {
+                    file_config
+                        .as_ref()
+                        .ok()
+                        .and_then(|c| c.cache.as_ref())
+                        .and_then(|c| c.index_busy_timeout_ms)
+                })
+                .unwrap_or(5000);
+        let index_lock_attempts =
+            env_or_ignored_for(invocation, "KACHE_INDEX_LOCK_ATTEMPTS", ignore_env)
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .or_else(|| {
+                    file_config
+                        .as_ref()
+                        .ok()
+                        .and_then(|c| c.cache.as_ref())
+                        .and_then(|c| c.index_lock_attempts)
+                })
+                .unwrap_or(3)
+                .max(1);
+        let index_lock_backoff_ms =
+            env_or_ignored_for(invocation, "KACHE_INDEX_LOCK_BACKOFF_MS", ignore_env)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| {
+                    file_config
+                        .as_ref()
+                        .ok()
+                        .and_then(|c| c.cache.as_ref())
+                        .and_then(|c| c.index_lock_backoff_ms)
+                })
+                .unwrap_or(20);
         let daemon_publish = Self::daemon_publish_enabled_for(invocation, &file_config);
         let native_runtime_warmup =
             Self::native_runtime_warmup_enabled_for(invocation, &file_config);
@@ -2912,6 +3006,11 @@ impl Config {
             out_dir_alias_root,
             deferred_durability,
             index_mode,
+            max_entries,
+            max_entry_bytes,
+            index_busy_timeout_ms,
+            index_lock_attempts,
+            index_lock_backoff_ms,
             daemon_publish,
             native_runtime_warmup,
             trust_daemon_execution,
@@ -6640,6 +6739,11 @@ impl From<&Config> for kache_core::store_config::Config {
             upload_spool_max_jobs: UPLOAD_SPOOL_MAX_JOBS,
             deferred_durability: config.deferred_durability,
             index_mode: config.index_mode,
+            index_busy_timeout_ms: config.index_busy_timeout_ms,
+            index_lock_attempts: config.index_lock_attempts,
+            index_lock_backoff_ms: config.index_lock_backoff_ms,
+            max_entries: config.max_entries,
+            max_entry_bytes: config.max_entry_bytes,
         }
     }
 }

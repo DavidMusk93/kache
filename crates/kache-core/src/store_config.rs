@@ -110,6 +110,19 @@ pub struct Config {
     /// later; a hit on an entry still pending verifies its bytes first.
     pub deferred_durability: bool,
     pub index_mode: IndexMode,
+    /// SQLite `busy_timeout` for the index writer, in milliseconds. Zero
+    /// leaves SQLite's default (no wait).
+    pub index_busy_timeout_ms: u64,
+    /// Attempts at `BEGIN IMMEDIATE` while the write lock stays busy. One
+    /// attempt means no retry beyond the busy timeout.
+    pub index_lock_attempts: u32,
+    /// Base delay between lock retries, in milliseconds; doubles per retry
+    /// with jitter and is capped at one second.
+    pub index_lock_backoff_ms: u64,
+    /// Maximum committed entries the store admits; `0` is unlimited.
+    pub max_entries: u64,
+    /// Maximum bytes one entry may hold; `0` is unlimited.
+    pub max_entry_bytes: u64,
 }
 
 impl From<&Config> for Config {
@@ -216,6 +229,11 @@ mod tests {
             upload_spool_max_jobs: 2,
             deferred_durability: false,
             index_mode: IndexMode::default(),
+            index_busy_timeout_ms: 5000,
+            index_lock_attempts: 3,
+            index_lock_backoff_ms: 20,
+            max_entries: 0,
+            max_entry_bytes: 0,
         };
         let second = Config {
             cache_dir: PathBuf::from("second/cache"),
