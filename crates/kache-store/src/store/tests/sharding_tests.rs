@@ -536,3 +536,117 @@ fn opening_with_fewer_shards_than_existing_shard_files_is_refused() {
         "unexpected error: {message}"
     );
 }
+
+#[test]
+fn sharded_maintenance_apis_aggregate_across_every_shard() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(sharded_config(dir.path(), 4)).unwrap();
+    for shard in 0..4 {
+        let key = key_for_shard("maintenance", 4, shard);
+        put_entry(
+            &store,
+            dir.path(),
+            &key,
+            "probe",
+            format!("maintenance-body-{shard}").as_bytes(),
+            10,
+        );
+    }
+
+    store.set_index_busy_timeout(250).unwrap();
+    let pages = store.index_page_stats().unwrap();
+    assert!(pages.pages > 0);
+    assert!(pages.page_size > 0);
+    let _ = store.index_should_compact().unwrap();
+    let _ = store.compact_index().unwrap();
+    let _ = store.compact_sparse_index().unwrap();
+    assert!(store.total_size().unwrap() > 0);
+    assert!(store.physical_size().unwrap() > 0);
+    assert_eq!(store.blobs_at_least(0).unwrap().len(), 4);
+    let blobs = store.blob_stats().unwrap();
+    assert_eq!(blobs.total_blobs, 4);
+    let _ = store.flush_durability(100).unwrap();
+    let _ = store.shadow_counterfactual().unwrap();
+    let _ = store.backfill_content_hashes().unwrap();
+    let _ = store.evict_stale_key_schemas(u32::MAX).unwrap();
+    let _ = store.sweep_orphan_blobs(Duration::from_secs(0)).unwrap();
+    assert_eq!(store.blob_index_drift().unwrap().total(), 0);
+    assert_eq!(store.blob_refcount_drift().unwrap().mismatched(), 0);
+    assert_eq!(store.reconcile_blob_index().unwrap().total(), 0);
+}
+
+#[test]
+fn sharded_backfill_entry_blobs_visits_every_shard_and_rebuilds_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(sharded_config(dir.path(), 4)).unwrap();
+    let mut keys = Vec::new();
+    for shard in 0..4 {
+        let key = key_for_shard("backfill-blobs", 4, shard);
+        put_entry(
+            &store,
+            dir.path(),
+            &key,
+            "probe",
+            format!("backfill-body-{shard}").as_bytes(),
+            10,
+        );
+        keys.push((key, shard));
+    }
+    for extra in 0..2 {
+        let key = key_for_shard(&format!("backfill-extra-{extra}"), 4, 0);
+        put_entry(
+            &store,
+            dir.path(),
+            &key,
+            "probe",
+            format!("backfill-extra-body-{extra}").as_bytes(),
+            10,
+        );
+        keys.push((key, 0));
+    }
+    for shard in 0..4 {
+        store
+            .shard_conn(shard)
+            .execute("DELETE FROM entry_blobs", [])
+            .unwrap();
+    }
+
+    assert_eq!(store.backfill_entry_blobs().unwrap(), keys.len());
+    for (key, shard) in &keys {
+        let mappings: i64 = store
+            .shard_conn(*shard)
+            .query_row(
+                "SELECT count(*) FROM entry_blobs WHERE cache_key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mappings, 1, "missing mapping for {key} on shard {shard}");
+    }
+
+    store
+        .shard_conn(2)
+        .execute("DELETE FROM entry_blobs", [])
+        .unwrap();
+    assert!(store.blob_index_drift().unwrap().total() > 0);
+    let (repaired, dropped) = store.reconcile_blob_index_dropping_unverifiable().unwrap();
+    assert!(repaired.total() > 0);
+    assert!(dropped.is_empty());
+    assert_eq!(store.blob_index_drift().unwrap().total(), 0);
+}
+
+#[test]
+fn sharded_reconcile_drops_unverifiable_entry_and_rebuilds_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(sharded_config(dir.path(), 2)).unwrap();
+    let key = key_for_shard("unverifiable", 2, 1);
+    put_entry(&store, dir.path(), &key, "probe", b"broken metadata", 10);
+    fs::remove_file(store.entry_dir(&key).join("meta.json")).unwrap();
+
+    let (drift, dropped) = store.reconcile_blob_index_dropping_unverifiable().unwrap();
+    assert_eq!(dropped, vec![key.clone()]);
+    assert!(drift.total() > 0);
+    assert!(!store.contains(&key));
+    assert!(!store.entry_dir(&key).exists());
+    assert_eq!(store.blob_index_drift().unwrap().total(), 0);
+}
