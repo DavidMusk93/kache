@@ -2039,6 +2039,9 @@ fn cc_assembler_hidden_input(expansion: &[u8]) -> Option<&'static str> {
     if literals.named_escape {
         return Some(r"\N{...}");
     }
+    if literals.assembler_separator {
+        return Some(r"\()");
+    }
     cc_assembler_text_hidden_input(&literals.text)
 }
 
@@ -2050,7 +2053,8 @@ fn cc_assembler_hidden_input(expansion: &[u8]) -> Option<&'static str> {
 /// string or a macro argument, or a slash for a comment the assembler skips
 /// (`.incbin/**/"f"`). That keeps C++ member access such as
 /// `opts.include(` out. A macro facility counts when a blank follows it;
-/// `.altmacro` and the directives that close a body count anywhere.
+/// `.altmacro` counts anywhere. Separators are checked by the token reader:
+/// ordinary C++ string data such as a regular expression can contain `\()`.
 ///
 /// `\()` joins pieces of a name only inside a body, so it does not count on
 /// its own, and libstdc++'s regex string `".[\\()*+?"` stays cacheable. A
@@ -2096,6 +2100,9 @@ struct CcStringLiterals {
     /// A C++23 named escape (`\N{LATIN SMALL LETTER B}`). It can spell any
     /// character, and decoding it would need the Unicode name table.
     named_escape: bool,
+    /// A `\()` in assembler text or in a macro that may supply that text,
+    /// rather than in an unrelated C-family string literal.
+    assembler_separator: bool,
 }
 
 /// Literal prefixes that open a raw string (`R"delim(...)delim"`).
@@ -2111,16 +2118,30 @@ const CC_LITERAL_PREFIXES: [&[u8]; 4] = [b"u8", b"u", b"U", b"L"];
 fn cc_string_literals(src: &[u8]) -> CcStringLiterals {
     let mut literals = CcStringLiterals::default();
     let mut joining = false;
+    let mut line_start = true;
+    let mut directive = false;
     let mut i = 0;
     while let Some(&byte) = src.get(i) {
         let next = if byte.is_ascii_whitespace() {
+            if byte == b'\n' && (i == 0 || src[i - 1] != b'\\') {
+                line_start = true;
+                directive = false;
+            }
             i + 1
         } else if byte == b'/' && matches!(src.get(i + 1), Some(b'*' | b'/')) {
             // Comments only survive a `-C` probe. The compiler reads one as a
             // blank, so literals on either side still join.
+            if src.get(i + 1) == Some(&b'/') {
+                line_start = true;
+                directive = false;
+            }
             cc_skip_comment(src, i)
         } else {
-            cc_read_token(src, i, &mut literals, &mut joining)
+            if line_start && byte == b'#' {
+                directive = true;
+            }
+            line_start = false;
+            cc_read_token(src, i, &mut literals, &mut joining, directive)
         };
         debug_assert!(next > i, "string literal reader must advance");
         i = next;
@@ -2136,6 +2157,7 @@ fn cc_read_token(
     i: usize,
     literals: &mut CcStringLiterals,
     joining: &mut bool,
+    directive: bool,
 ) -> usize {
     let word_end = cc_word_end(src, i);
     let word = &src[i..word_end];
@@ -2149,20 +2171,40 @@ fn cc_read_token(
             literals.text.push(b'\n');
         }
         *joining = true;
-        return match raw_paren {
+        let previous = literals.text.len().saturating_sub(2);
+        let next = match raw_paren {
             Some(paren) => cc_read_raw_string(src, word_end, paren, &mut literals.text),
             None => cc_read_string(src, word_end, literals),
         };
+        // A raw read-set key must still refuse macro pieces that can become
+        // assembler text after expansion. Unrelated string data is not text
+        // the assembler reads.
+        if directive && cc_has_assembler_separator(&literals.text[previous..]) {
+            literals.assembler_separator = true;
+        }
+        return next;
     }
     *joining = false;
     if quote == Some(b'\'') && plain() {
         return cc_skip_char_literal(src, word_end);
     }
     if word.is_empty() {
+        if src[i..].starts_with(br"\()") {
+            literals.assembler_separator = true;
+        }
         return i + 1;
     }
-    if matches!(word, b"asm" | b"__asm" | b"__asm__") && !cc_asm_text_is_literal(src, word_end) {
-        literals.computed_asm = true;
+    if matches!(word, b"asm" | b"__asm" | b"__asm__")
+        && let Some(start) = cc_asm_text_start(src, word_end)
+    {
+        if cc_starts_string_literal(src, start) {
+            literals.assembler_separator |= cc_asm_literal_has_separator(src, start);
+        } else if !directive {
+            // `-g3 -E` preserves unused `#define` bodies, including libc's
+            // unexpanded symbol-label macros. Only expanded asm operands can
+            // make the compiler assemble computed text.
+            literals.computed_asm = true;
+        }
     }
     word_end
 }
@@ -2350,12 +2392,9 @@ fn cc_skip_comment(src: &[u8], start: usize) -> usize {
         .map_or(src.len(), |offset| rest + offset + close.len())
 }
 
-/// Whether the `asm` keyword ending at `after` takes a written string. Clang
-/// accepts a constant expression in its place, which can build any text, so
-/// anything else counts as computed. A word not followed by `(` is not an
-/// `asm` statement.
-fn cc_asm_text_is_literal(src: &[u8], after: usize) -> bool {
-    let skip_blanks = |mut i: usize| loop {
+/// Skip blanks and comments, which the C-family compiler treats as blanks.
+fn cc_skip_blanks(src: &[u8], mut i: usize) -> usize {
+    loop {
         let next = if src.get(i).is_some_and(u8::is_ascii_whitespace) {
             i + 1
         } else if src.get(i) == Some(&b'/') && matches!(src.get(i + 1), Some(b'*' | b'/')) {
@@ -2365,25 +2404,55 @@ fn cc_asm_text_is_literal(src: &[u8], after: usize) -> bool {
         };
         debug_assert!(next > i, "asm reader must advance");
         i = next;
-    };
-    let mut i = skip_blanks(after);
+    }
+}
+
+/// The operand after an `asm` keyword, or no operand for an ordinary word.
+fn cc_asm_text_start(src: &[u8], after: usize) -> Option<usize> {
+    let mut i = cc_skip_blanks(src, after);
     loop {
         let end = cc_word_end(src, i);
         match &src[i..end] {
             b"volatile" | b"__volatile__" | b"__volatile" | b"inline" | b"__inline__" | b"goto" => {
-                i = skip_blanks(end)
+                i = cc_skip_blanks(src, end)
             }
             b"" if src.get(i) == Some(&b'(') => break,
-            _ => return true,
+            _ => return None,
         }
     }
-    let start = skip_blanks(i + 1);
+    Some(cc_skip_blanks(src, i + 1))
+}
+
+fn cc_starts_string_literal(src: &[u8], start: usize) -> bool {
     let end = cc_word_end(src, start);
-    let word = &src[start..end];
+    let Some(word) = src.get(start..end) else {
+        return false;
+    };
     src.get(end) == Some(&b'"')
         && (word.is_empty()
             || CC_LITERAL_PREFIXES.contains(&word)
             || CC_RAW_STRING_PREFIXES.contains(&word))
+}
+
+fn cc_has_assembler_separator(text: &[u8]) -> bool {
+    text.windows(3).any(|window| window == br"\()")
+}
+
+/// Only the initial adjacent literals are the asm template. Constraints and
+/// unrelated strings later in the statement are ordinary C-family data.
+fn cc_asm_literal_has_separator(src: &[u8], mut start: usize) -> bool {
+    let mut literals = CcStringLiterals::default();
+    while cc_starts_string_literal(src, start) {
+        let quote = cc_word_end(src, start);
+        let word = &src[start..quote];
+        start =
+            match cc_raw_delimiter(src, quote).filter(|_| CC_RAW_STRING_PREFIXES.contains(&word)) {
+                Some(paren) => cc_read_raw_string(src, quote, paren, &mut literals.text),
+                None => cc_read_string(src, quote, &mut literals),
+            };
+        start = cc_skip_blanks(src, start);
+    }
+    cc_has_assembler_separator(&literals.text)
 }
 
 /// The text after each whole-word, case-insensitive occurrence of `name`.
@@ -7720,7 +7789,7 @@ fn cc_header_probe_scan(text: &[u8]) -> Option<CcHeaderProbeScan> {
             scanned_to = end;
             continue;
         }
-        let mut end = cc_read_token(text, i, &mut CcStringLiterals::default(), &mut false);
+        let mut end = cc_read_token(text, i, &mut CcStringLiterals::default(), &mut false, false);
         // The compilers read `$` as part of a name by default, and a Windows
         // SDK header every unit reads defines `__$allowed_on_parameter`. A
         // name that holds one stays one token, so it resolves as any other.
@@ -9606,6 +9675,9 @@ fn cc_raw_assembler_hidden_input(text: &[u8]) -> Option<&'static str> {
                 let literals = cc_string_literals(text);
                 if literals.named_escape {
                     return Some(r"\N{...}");
+                }
+                if literals.assembler_separator {
+                    return Some(r"\()");
                 }
                 cc_assembler_text_hidden_input(&literals.text)
             })

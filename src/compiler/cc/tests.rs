@@ -5896,8 +5896,9 @@ fn assembler_file_reads_and_macros_are_refused() {
     assert_eq!(found(".endrx"), None);
 
     // Outside a body the assembler rejects `\()`, so it is not refused on
-    // its own: libstdc++'s <regex> scanner spells it.
-    assert_eq!(found(".inc\\()bin \"p.bin\""), None);
+    // its own; unrelated C-family string data such as libstdc++'s <regex>
+    // scanner is not assembler text.
+    assert_eq!(found(".inc\\()bin \"p.bin\""), Some(r"\()"));
     assert_eq!(found(r#"const char* s = ".[\\()*+?{|^$";"#), None);
     // zstd's sequence fields and comments.
     assert_eq!(found("outSeqs[i].rep = 0;"), None);
@@ -6070,6 +6071,62 @@ fn asm_with_a_computed_string_is_refused() {
         r#"asm(/* why */ "nop"); asm volatile // why
             ("nop");"#
     ));
+}
+
+/// GCC's level-three debug probe emits unused libc macro definitions. Their
+/// unexpanded symbol aliases cannot cause the assembler to read a file.
+#[test]
+fn debug_macro_definitions_are_not_computed_inline_assembly() {
+    let expansion =
+        b"#define __REDIRECT(name, proto, alias) name proto __asm__ (__ASMNAME (#alias))\n\
+                      #define __ASMNAME(cname) __ASMNAME2 (__USER_LABEL_PREFIX__, cname)\n\
+                      int probe() { return 73; }\n";
+    assert_eq!(cc_assembler_hidden_input(expansion), None);
+    assert_eq!(
+        cc_assembler_hidden_input(
+            b"  #define ALIAS(name) \\\n __asm__(BUILD(name))\nint probe() { return 73; }\n"
+        ),
+        None
+    );
+    for expansion in [
+        b"#define UNUSED(name) __asm__(BUILD(name))\nasm((text()));".as_slice(),
+        b"#define UNUSED(name) __asm__(BUILD(name)) // end\nasm((text()));".as_slice(),
+        b"#line 1 \"unit.cc\"\nasm((text()));".as_slice(),
+    ] {
+        assert_eq!(cc_assembler_hidden_input(expansion), Some("asm((...))"));
+    }
+}
+
+/// This is the libstdc++ regular expression character set found in the
+/// StreamEngine expansion. It is data, rather than an assembler separator.
+#[test]
+fn regex_character_sets_are_not_assembler_macro_separators() {
+    let expansion = br#"const char* pattern() { return ".[\\()*+?{|^$"; }"#;
+    assert_eq!(cc_assembler_hidden_input(expansion), None);
+    assert_eq!(cc_raw_assembler_hidden_input(expansion), None);
+    assert_eq!(
+        cc_assembler_hidden_input(br#"asm("nop" : : ".[\\()*+?{|^$" (x));"#),
+        None,
+        "a constraint string is not the asm template"
+    );
+}
+
+#[test]
+fn assembler_separators_in_templates_and_macro_pieces_still_refuse() {
+    for expansion in [
+        br#"__asm__(".inc\\()bin \"p\"");"#.as_slice(),
+        br#"asm volatile(".inc" /* blank */ R"(\()bin "p")");"#.as_slice(),
+        br#"#define TEMPLATE ".inc\\" "()bin \"p\"""#.as_slice(),
+        b".inc\\()bin \"p.bin\"".as_slice(),
+    ] {
+        assert_eq!(cc_assembler_hidden_input(expansion), Some(r"\()"));
+        assert_eq!(cc_raw_assembler_hidden_input(expansion), Some(r"\()"));
+    }
+    assert_eq!(
+        cc_assembler_hidden_input(b"asm(R\"cut(nop)unterminated"),
+        None,
+        "an invalid raw string must not panic in the admission reader"
+    );
 }
 
 /// #1015 through the real preprocessor: assembly and inline `asm` that
