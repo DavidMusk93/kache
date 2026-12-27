@@ -650,3 +650,42 @@ fn sharded_reconcile_drops_unverifiable_entry_and_rebuilds_drift() {
     assert!(!store.entry_dir(&key).exists());
     assert_eq!(store.blob_index_drift().unwrap().total(), 0);
 }
+
+#[test]
+fn sharded_list_entries_sorts_merged_rows_and_shadow_counterfactual_reads_all_shards() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(sharded_config(dir.path(), 2)).unwrap();
+    let key = key_for_shard("shadow", 2, 1);
+    put_entry(&store, dir.path(), &key, "probe", b"shadow body", 10);
+
+    for sort in ["", "size", "hits", "age"] {
+        let listed = store.list_entries(sort).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].cache_key, key);
+    }
+
+    let live_policy = crate::eviction::SIZE_PRESSURE_POLICY;
+    store
+        .db
+        .execute(
+            "INSERT INTO shadow_victims
+                (cache_key, swept_at, shadow_policy, size, hit_count, compile_time_ms, live_policy)
+             VALUES (?1, '2026-12-27 00:00:00', 'value-density', 11, 0, 100, ?2)",
+            params![key, live_policy],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO eviction_tombstones
+                (cache_key, evicted_at, policy, size, hit_count, idle_hours,
+                 compile_time_ms, demanded_at, shadow_policy, shadow_would_evict)
+             VALUES (?1, '2026-12-27 00:01:00', ?2, 11, 0, 0, 100, NULL, 'value-density', 1)",
+            params![key, live_policy],
+        )
+        .unwrap();
+
+    let counterfactual = store.shadow_counterfactual().unwrap();
+    assert_eq!(counterfactual.shadow.evicted, 1);
+    assert_eq!(counterfactual.shadow.bytes, 11);
+}

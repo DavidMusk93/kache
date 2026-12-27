@@ -3110,4 +3110,22 @@ mod tests {
             .unwrap();
         assert_eq!(rows, if cfg!(windows) { 2 } else { 1 });
     }
+
+    #[test]
+    fn index_connections_and_entry_lookup_cover_single_connection_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE entries (cache_key TEXT, crate_name TEXT, unit_id TEXT);")
+            .unwrap();
+
+        let borrowed = FileHashCache::Borrowed(&conn);
+        assert_eq!(borrowed.index_connections().len(), 1);
+        assert!(!borrowed.has_entry_for_unit("crate", "unit").unwrap());
+        assert!(!borrowed.has_entry_for_unit("crate", "").unwrap());
+
+        let owned = FileHashCache::Owned(conn);
+        assert_eq!(owned.index_connections().len(), 1);
+        assert!(!owned.has_entry_for_unit("crate", "unit").unwrap());
+    }
 }
