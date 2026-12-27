@@ -351,7 +351,25 @@ fn sharded_file_hash_cache_finds_entries_on_every_shard() {
     let key = key_for_shard("unit", 4, 2);
     put_entry(&store, dir.path(), &key, "probe_crate", b"unit body", 10);
     store.record_entry_unit(&key, "unit-a", None).unwrap();
+    let primary_key = key_for_shard("unit-primary", 4, 0);
+    put_entry(
+        &store,
+        dir.path(),
+        &primary_key,
+        "probe_primary",
+        b"primary unit body",
+        10,
+    );
+    store
+        .record_entry_unit(&primary_key, "unit-primary", None)
+        .unwrap();
     let cache = store.file_hash_cache();
+    assert_eq!(cache.index_connections().len(), 4);
+    assert!(
+        cache
+            .has_entry_for_unit("probe_primary", "unit-primary")
+            .unwrap()
+    );
     assert!(cache.has_entry_for_unit("probe_crate", "unit-a").unwrap());
     assert!(cache.has_entry_for_unit("probe_crate", "").unwrap());
     assert!(!cache.has_entry_for_unit("probe_crate", "unit-z").unwrap());
@@ -688,4 +706,9 @@ fn sharded_list_entries_sorts_merged_rows_and_shadow_counterfactual_reads_all_sh
     let counterfactual = store.shadow_counterfactual().unwrap();
     assert_eq!(counterfactual.shadow.evicted, 1);
     assert_eq!(counterfactual.shadow.bytes, 11);
+    assert!(store.compile_time_candidates(0, 1000).unwrap().is_empty());
+    assert_eq!(
+        store.preview_rustc_version("nonexistent").unwrap().entries,
+        0
+    );
 }
