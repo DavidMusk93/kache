@@ -109,7 +109,7 @@ fn sharded_store_distributes_entries_and_serves_roundtrip() {
     let mut keys = Vec::new();
     for shard in [0usize, 1, 2, 3] {
         let key = key_for_shard("roundtrip", 4, shard);
-        assert_eq!(store.locate_shard_index(&key), shard);
+        assert_eq!(store.locate_shard_index(&key).unwrap(), shard);
         put_entry(&store, dir.path(), &key, "probe", key.as_bytes(), 10);
         keys.push((key, shard));
     }
@@ -327,7 +327,7 @@ fn legacy_shard_zero_rows_resolve_after_enabling_shards() {
 
     let store = Store::open(sharded_config(dir.path(), 4)).unwrap();
     assert_eq!(
-        store.locate_shard_index(&key),
+        store.locate_shard_index(&key).unwrap(),
         0,
         "the legacy row remains on shard 0"
     );
@@ -510,4 +510,29 @@ fn sharded_compile_time_candidates_merge_every_shard_by_retry_time() {
     let rendered = format!("{:?}", candidates[0]);
     assert!(rendered.contains(&earlier), "{rendered}");
     assert!(rendered.contains("shard: 1"), "{rendered}");
+}
+
+#[test]
+fn opening_with_fewer_shards_than_existing_shard_files_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let store = Store::open(sharded_config(dir.path(), 4)).unwrap();
+        let key = key_for_shard("unconfigured", 4, 3);
+        put_entry(&store, dir.path(), &key, "probe", b"lives on shard 3", 10);
+        assert!(store.config.index_db_path_for_shard(3).is_file());
+    }
+
+    let error = match Store::open(sharded_config(dir.path(), 2)) {
+        Ok(_) => panic!("opening with hidden shard files must fail"),
+        Err(error) => error,
+    };
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("beyond the configured index_shards=2"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        message.contains("index.db.shard-2"),
+        "unexpected error: {message}"
+    );
 }

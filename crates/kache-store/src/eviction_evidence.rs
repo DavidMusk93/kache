@@ -279,7 +279,16 @@ pub(crate) fn entry_hit_stats(
             })?;
             for row in rows {
                 let (key, hits, accessed) = row?;
-                stats.insert(key, (hits, accessed));
+                match stats.entry(key) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert((hits, accessed));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        let (total_hits, last_accessed) = slot.get_mut();
+                        *total_hits = total_hits.saturating_add(hits);
+                        *last_accessed = (*last_accessed).max(accessed);
+                    }
+                }
             }
         }
     }

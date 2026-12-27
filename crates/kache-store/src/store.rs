@@ -3248,6 +3248,66 @@ fn positive_or_none(value: i64) -> Option<u64> {
 
 type ShardedAuthoritativeBlobIndexes = (Vec<AuthoritativeBlobIndex>, Vec<(usize, String)>);
 
+fn locate_shard_sqlite_error(error: anyhow::Error) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+        Some(error.to_string()),
+    )
+}
+
+/// Shard files on disk beyond the configured shard count. Opening with a
+/// lower count would hide their rows from lookups, eviction and orphan sweeps,
+/// and an orphan sweep could unlink blobs still referenced by those rows.
+fn unconfigured_shard_index_files(config: &Config) -> Result<Vec<PathBuf>> {
+    let configured = config.effective_index_shards();
+    let mut extra = Vec::new();
+    let entries = match fs::read_dir(&config.cache_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(extra),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "scanning cache directory {} for index shard files",
+                    config.cache_dir.display()
+                )
+            });
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(rest) = name.strip_prefix("index.db.shard-") else {
+            continue;
+        };
+        let Ok(shard) = rest.parse::<usize>() else {
+            continue;
+        };
+        if shard >= configured {
+            extra.push(entry.path());
+        }
+    }
+    extra.sort();
+    Ok(extra)
+}
+
+fn ensure_no_unconfigured_shard_files(config: &Config) -> Result<()> {
+    let extra = unconfigured_shard_index_files(config)?;
+    if extra.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "store {} has index shard file(s) beyond the configured index_shards={}: {}; raise \
+         KACHE_INDEX_SHARDS / cache.index_shards to cover them, or remove/migrate the files",
+        config.cache_dir.display(),
+        config.effective_index_shards(),
+        extra
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+}
+
 impl<P: ArtifactPolicy> ArtifactStore<P> {
     pub fn open(config: impl Into<Config>) -> Result<Self> {
         Self::open_with_options(
@@ -3264,6 +3324,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         fs::create_dir_all(&store_dir)
             .with_context(|| format!("creating store directory {}", store_dir.display()))?;
 
+        ensure_no_unconfigured_shard_files(&config)?;
         let db_paths = config.index_db_paths();
         let mut opened = Vec::with_capacity(db_paths.len());
         let mut recovered = false;
@@ -3360,6 +3421,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     }
 
     fn open_read_only_index(config: Config, options: StoreOptions, live_wal: bool) -> Result<Self> {
+        ensure_no_unconfigured_shard_files(&config)?;
         let db_paths = config.index_db_paths();
         let mut opened = Vec::with_capacity(db_paths.len());
         for db_path in &db_paths {
@@ -3472,7 +3534,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         (u64::from_le_bytes(bytes) as usize) % count
     }
 
-    fn shard_has_key(&self, shard: usize, cache_key: &str) -> bool {
+    fn shard_has_key(&self, shard: usize, cache_key: &str) -> rusqlite::Result<bool> {
         self.shard_conn(shard)
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM entries WHERE cache_key = ?1)
@@ -3481,23 +3543,24 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 |row| row.get::<_, i64>(0),
             )
             .map(|found| found != 0)
-            .unwrap_or(false)
     }
 
     /// Shard that owns `cache_key`: its home shard when it has no row yet, or
     /// whichever shard already holds a row for it (legacy rows after a shard
-    /// count change, or a single-shard store upgraded in place).
-    fn locate_shard_index(&self, cache_key: &str) -> usize {
+    /// count change, or a single-shard store upgraded in place). A read error
+    /// is returned instead of being treated as "absent", which would route a
+    /// live legacy key to its home shard and duplicate or hide its row.
+    fn locate_shard_index(&self, cache_key: &str) -> Result<usize> {
         let home = self.shard_index_for_key(cache_key);
-        if self.shard_count() <= 1 || self.shard_has_key(home, cache_key) {
-            return home;
+        if self.shard_count() <= 1 || self.shard_has_key(home, cache_key)? {
+            return Ok(home);
         }
         for shard in 0..self.shard_count() {
-            if shard != home && self.shard_has_key(shard, cache_key) {
-                return shard;
+            if shard != home && self.shard_has_key(shard, cache_key)? {
+                return Ok(shard);
             }
         }
-        home
+        Ok(home)
     }
 
     fn committed_entry_count(&self) -> rusqlite::Result<u64> {
@@ -3694,7 +3757,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         }
 
         // Check if it's committed in the database
-        self.shard_conn(self.locate_shard_index(cache_key))
+        let Ok(shard) = self.locate_shard_index(cache_key) else {
+            return false;
+        };
+        self.shard_conn(shard)
             .query_row(
                 "SELECT committed FROM entries WHERE cache_key = ?1",
                 params![cache_key],
@@ -3829,7 +3895,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if let Some(hook) = HIT_STATE_READ_HOOK.with(|slot| slot.borrow_mut().take()) {
             hook();
         }
-        self.shard_conn(self.locate_shard_index(cache_key))
+        let shard = self
+            .locate_shard_index(cache_key)
+            .map_err(locate_shard_sqlite_error)?;
+        self.shard_conn(shard)
             .prepare_cached(
                 "SELECT durable, unixepoch(last_accessed) FROM entries
                  WHERE cache_key = ?1 AND committed = 1",
@@ -3840,7 +3909,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
 
     fn stamp_hit_if_due(&self, cache_key: &str) -> rusqlite::Result<()> {
         // Another process can refresh the stamp while this process verifies blobs.
-        self.shard_conn(self.locate_shard_index(cache_key))
+        let shard = self
+            .locate_shard_index(cache_key)
+            .map_err(locate_shard_sqlite_error)?;
+        self.shard_conn(shard)
             .prepare_cached(
                 "UPDATE entries SET last_accessed = datetime('now'), hit_count = hit_count + 1
                  WHERE cache_key = ?1 AND committed = 1
@@ -4321,7 +4393,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         } else {
             None
         };
-        let put_shard = self.locate_shard_index(cache_key);
+        let put_shard = self.locate_shard_index(cache_key)?;
         let tx = self.begin_immediate_writer_on(self.shard_conn(put_shard))?;
         // Authoritative capacity check under the write lock: two puts that
         // both passed the pre-check must not both grow the store past the cap.
@@ -4554,11 +4626,17 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // Content verification above and the strict flush below stay outside it.
         let crate_type_str = meta.crate_types.join(",");
         let num_features = meta.features.len() as i64;
-        let import_shard = self.locate_shard_index(cache_key);
-        let tx = rusqlite::Transaction::new_unchecked(
-            self.shard_conn(import_shard),
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
+        let import_shard = self.locate_shard_index(cache_key)?;
+        // Prediction tables live on shard 0. Lock shard 0 before a higher
+        // entry shard (ascending order) and commit the prediction before the
+        // entry so a prediction failure cannot leave an entry committed while
+        // reporting failure.
+        let prediction_tx = if import_shard != 0 && prediction.is_some() {
+            Some(self.begin_immediate_writer_on(&self.db)?)
+        } else {
+            None
+        };
+        let tx = self.begin_immediate_writer_on(self.shard_conn(import_shard))?;
         // A second download of a committed key (two daemons, a retried
         // prefetch) replaces a generation that already holds references.
         release_entry_blob_refs(&tx, cache_key)?;
@@ -4580,24 +4658,17 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             "INSERT OR REPLACE INTO entries (cache_key, crate_name, crate_type, profile, num_features, size, content_hash, compile_time_ms, key_schema, committed, durable, imported_at, compile_time_backfilled, rustc_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, unixepoch(), 1, ?11)",
             params![cache_key, meta.crate_name, crate_type_str, meta.profile, num_features, total_size as i64, content_hash, meta.compile_time_ms as i64, meta.key_schema, false, meta.rustc_version],
         )?;
-        if import_shard == 0
-            && let Some(prediction) = prediction
-        {
-            prediction.record(&tx)?;
+        if let Some(prediction) = prediction {
+            if import_shard == 0 {
+                prediction.record(&tx)?;
+            } else if let Some(prediction_tx) = &prediction_tx {
+                prediction.record(prediction_tx)?;
+            }
         }
-        tx.commit()?;
-        // Input predictions live on shard 0 only; record them separately when
-        // the entry's home shard is another shard.
-        if import_shard != 0
-            && let Some(prediction) = prediction
-        {
-            let prediction_tx = rusqlite::Transaction::new_unchecked(
-                &self.db,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            prediction.record(&prediction_tx)?;
+        if let Some(prediction_tx) = prediction_tx {
             prediction_tx.commit()?;
         }
+        tx.commit()?;
 
         // Remove downloaded duplicates whose content-addressed inode already
         // existed. The locked installation above preserves that winner.
@@ -4667,7 +4738,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // without weakening the production lock or relying on scheduler
         // sleeps.
         before_write_lock();
-        let discard_shard = self.locate_shard_index(cache_key);
+        let discard_shard = self.locate_shard_index(cache_key)?;
         let tx = rusqlite::Transaction::new_unchecked(
             self.shard_conn(discard_shard),
             rusqlite::TransactionBehavior::Immediate,
@@ -4789,15 +4860,27 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let mut by_shard: std::collections::BTreeMap<usize, Vec<&VerifiedRestoredEntry>> =
             std::collections::BTreeMap::new();
         for entry in entries {
-            let shard = self.locate_shard_index(&entry.cache_key);
+            let shard = self.locate_shard_index(&entry.cache_key)?;
             by_shard.entry(shard).or_default().push(entry);
         }
+        // Take every involved shard's writer lock in ascending shard order
+        // before registering any entry, so a failure on a later shard rolls
+        // back the whole batch instead of leaving an early shard committed
+        // while reporting an error.
+        let mut txs: Vec<(usize, rusqlite::Transaction<'_>)> = Vec::with_capacity(by_shard.len());
+        for &shard in by_shard.keys() {
+            txs.push((
+                shard,
+                self.begin_immediate_writer_on(self.shard_conn(shard))?,
+            ));
+        }
         let mut imported = 0usize;
-        for (shard, batch) in by_shard {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.shard_conn(shard),
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
+        for (shard, batch) in &by_shard {
+            let tx = &mut txs
+                .iter_mut()
+                .find(|(tx_shard, _)| tx_shard == shard)
+                .expect("every shard in by_shard acquired a transaction")
+                .1;
             for entry in batch {
                 let meta = &entry.meta;
                 let total_size: u64 = meta.files.iter().map(|file| file.size).sum();
@@ -4837,7 +4920,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 // This key had an unfinished row or none at all. Release its old
                 // mappings before counting the new files, preserving shared blobs
                 // even when an older importer failed to count every mapping.
-                release_entry_blob_refs(&tx, &entry.cache_key)?;
+                release_entry_blob_refs(tx, &entry.cache_key)?;
 
                 for file in &meta.files {
                     let added = tx.execute(
@@ -4851,13 +4934,15 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                         )?;
                     }
                 }
-                record_entry_blobs(&tx, &entry.cache_key, &meta.files)?;
+                record_entry_blobs(tx, &entry.cache_key, &meta.files)?;
                 tx.execute(
                     "UPDATE entries SET committed = 1 WHERE cache_key = ?1",
                     params![entry.cache_key],
                 )?;
                 imported += 1;
             }
+        }
+        for (_, tx) in txs {
             tx.commit()?;
         }
 
@@ -5080,10 +5165,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if self.shard_count() > 1 {
             let mut txs = Vec::with_capacity(self.shard_count());
             for shard in 0..self.shard_count() {
-                txs.push(rusqlite::Transaction::new_unchecked(
-                    self.shard_conn(shard),
-                    rusqlite::TransactionBehavior::Immediate,
-                )?);
+                txs.push(self.begin_immediate_writer_on(self.shard_conn(shard))?);
             }
             let result = (|| -> Result<BlobIndexDrift> {
                 let (expected, _) = self.authoritative_blob_indexes_sharded(false)?;
@@ -5174,10 +5256,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if self.shard_count() > 1 {
             let mut txs = Vec::with_capacity(self.shard_count());
             for shard in 0..self.shard_count() {
-                txs.push(rusqlite::Transaction::new_unchecked(
-                    self.shard_conn(shard),
-                    rusqlite::TransactionBehavior::Immediate,
-                )?);
+                txs.push(self.begin_immediate_writer_on(self.shard_conn(shard))?);
             }
             let result = (|| -> Result<(BlobIndexDrift, Vec<String>)> {
                 let (expected, dropped) =
@@ -5407,7 +5486,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let crate_type_str = meta.crate_types.join(",");
         let num_features = meta.features.len() as i64;
 
-        let rebuild_shard = self.locate_shard_index(cache_key);
+        let rebuild_shard = self.locate_shard_index(cache_key)?;
         let tx = self.shard_conn(rebuild_shard).unchecked_transaction()?;
         // Claim the entry row first. If it is already there, a concurrent or
         // earlier rebuild owns this entry's refcounts and we must not add more.
@@ -6157,7 +6236,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if self.durable_writes() {
             self.flush_entry_durability(cache_key)?;
             let durable: bool = self
-                .shard_conn(self.locate_shard_index(cache_key))
+                .shard_conn(self.locate_shard_index(cache_key)?)
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM entries
                  WHERE cache_key = ?1 AND committed = 1 AND durable = 1)",
@@ -6175,8 +6254,11 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// Whether an entry's blobs and metadata have reached disk. A lookup reads
     /// this after [`Self::contains`] found the entry committed.
     fn entry_is_durable(&self, cache_key: &str) -> bool {
+        let Ok(shard) = self.locate_shard_index(cache_key) else {
+            return true;
+        };
         match self
-            .shard_conn(self.locate_shard_index(cache_key))
+            .shard_conn(shard)
             .query_row(
                 "SELECT durable FROM entries WHERE cache_key = ?1",
                 params![cache_key],
@@ -6259,7 +6341,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         before_promotion: impl FnOnce(),
     ) -> Result<bool> {
         self.refuse_write("flush entry durability")?;
-        let pending_shard = self.locate_shard_index(cache_key);
+        let pending_shard = self.locate_shard_index(cache_key)?;
         let pending_hash: Option<String> = self
             .shard_conn(pending_shard)
             .query_row(
@@ -6458,7 +6540,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         #[cfg(windows)]
         let _writer = if writer_guard.is_none() {
             Some(rusqlite::Transaction::new_unchecked(
-                self.shard_conn(self.locate_shard_index(cache_key)),
+                self.shard_conn(self.locate_shard_index(cache_key)?),
                 rusqlite::TransactionBehavior::Immediate,
             )?)
         } else {
@@ -6490,11 +6572,19 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let mut page_size = 0u64;
         for shard in 0..self.shard_count() {
             let stats = crate::file_hash::index_page_stats(self.shard_conn(shard))?;
-            pages = pages.saturating_add(stats.pages);
-            free_pages = free_pages.saturating_add(stats.free_pages);
             if page_size == 0 {
                 page_size = stats.page_size;
+            } else if stats.page_size != page_size {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                    Some(format!(
+                        "index shard {shard} page_size {} differs from shard 0 page_size {page_size}",
+                        stats.page_size
+                    )),
+                ));
             }
+            pages = pages.saturating_add(stats.pages);
+            free_pages = free_pages.saturating_add(stats.free_pages);
         }
         Ok(crate::file_hash::IndexPageStats {
             pages,
@@ -6518,6 +6608,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// later maintenance tick retries it.
     pub fn compact_index(&self) -> anyhow::Result<crate::file_hash::IndexCompaction> {
         let mut busy = false;
+        let mut insufficient = None;
         let mut compacted = false;
         let mut before_total = 0u64;
         let mut after_total = 0u64;
@@ -6530,13 +6621,13 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 }
                 crate::file_hash::IndexCompaction::Busy => busy = true,
                 crate::file_hash::IndexCompaction::InsufficientSpace { needed, free } => {
-                    return Ok(crate::file_hash::IndexCompaction::InsufficientSpace {
-                        needed,
-                        free,
-                    });
+                    insufficient.get_or_insert((needed, free));
                 }
                 crate::file_hash::IndexCompaction::NotNeeded => {}
             }
+        }
+        if let Some((needed, free)) = insufficient {
+            return Ok(crate::file_hash::IndexCompaction::InsufficientSpace { needed, free });
         }
         if busy {
             return Ok(crate::file_hash::IndexCompaction::Busy);
@@ -6556,14 +6647,22 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let mut before_total = 0u64;
         let mut after_total = 0u64;
         let mut compacted = false;
+        let mut first_error: Option<anyhow::Error> = None;
         for shard in 0..self.shard_count() {
-            if let Some((before, after)) =
-                crate::index_compaction::compact_sparse_index_on(self.shard_conn(shard))?
-            {
-                compacted = true;
-                before_total = before_total.saturating_add(before);
-                after_total = after_total.saturating_add(after);
+            match crate::index_compaction::compact_sparse_index_on(self.shard_conn(shard)) {
+                Ok(Some((before, after))) => {
+                    compacted = true;
+                    before_total = before_total.saturating_add(before);
+                    after_total = after_total.saturating_add(after);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         Ok(compacted.then_some((before_total, after_total)))
     }
@@ -6678,7 +6777,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if unit.is_empty() && registry_package.is_none() {
             return Ok(());
         }
-        self.shard_conn(self.locate_shard_index(cache_key))
+        self.shard_conn(self.locate_shard_index(cache_key)?)
             .execute(
                 "UPDATE entries
                 SET unit_id = CASE WHEN ?2 = '' THEN unit_id ELSE ?2 END,
@@ -8079,10 +8178,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if self.shard_count() > 1 {
             let mut txs = Vec::with_capacity(self.shard_count());
             for shard in 0..self.shard_count() {
-                txs.push(rusqlite::Transaction::new_unchecked(
-                    self.shard_conn(shard),
-                    rusqlite::TransactionBehavior::Immediate,
-                )?);
+                txs.push(self.begin_immediate_writer_on(self.shard_conn(shard))?);
             }
             let result = (|| -> Result<()> {
                 let mut referenced = std::collections::HashSet::new();
@@ -8168,7 +8264,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 && let Ok(meta) = serde_json::from_str::<EntryMeta>(&content)
             {
                 let content_hash = compute_content_hash(&meta.files);
-                self.shard_conn(self.locate_shard_index(key)).execute(
+                self.shard_conn(self.locate_shard_index(key)?).execute(
                     "UPDATE entries SET content_hash = ?1 WHERE cache_key = ?2",
                     params![content_hash, key],
                 )?;
@@ -8228,6 +8324,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                     .collect::<rusqlite::Result<Vec<_>>>()?,
             );
         } else {
+            // Query every shard, then take keys round-robin so a busy early
+            // shard cannot consume the whole batch and starve later shards.
+            let mut per_shard: Vec<Vec<String>> = Vec::with_capacity(self.shard_count());
             for shard in 0..self.shard_count() {
                 let mut stmt = self.shard_conn(shard).prepare(
                     "SELECT cache_key FROM entries
@@ -8236,12 +8335,25 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                      ORDER BY RANDOM()
                      LIMIT ?1",
                 )?;
-                keys.extend(
+                per_shard.push(
                     stmt.query_map(params![limit], |row| row.get::<_, String>(0))?
                         .collect::<rusqlite::Result<Vec<_>>>()?,
                 );
             }
-            keys.truncate(limit.max(0) as usize);
+            let limit = limit.max(0) as usize;
+            let longest = per_shard.iter().map(Vec::len).max().unwrap_or(0);
+            if limit > 0 {
+                'outer: for index in 0..longest {
+                    for shard_keys in &per_shard {
+                        if let Some(key) = shard_keys.get(index) {
+                            keys.push(key.clone());
+                            if keys.len() >= limit {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let mut updated = 0;
@@ -8251,7 +8363,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 && let Ok(meta) = serde_json::from_str::<EntryMeta>(&content)
                 && !meta.files.is_empty()
             {
-                let key_shard = self.locate_shard_index(key);
+                let key_shard = self.locate_shard_index(key)?;
                 let tx = self.shard_conn(key_shard).unchecked_transaction()?;
                 // Re-check under the write lock: a concurrent put/import may
                 // have registered this entry's rows since the SELECT above —
@@ -8787,7 +8899,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// hash per reference, as `meta.files` would list them. Empty for an
     /// entry never mapped (a legacy entry not yet backfilled).
     fn mapped_blob_references(&self, cache_key: &str) -> Result<Vec<String>> {
-        let shard = self.locate_shard_index(cache_key);
+        let shard = self.locate_shard_index(cache_key)?;
         let mut stmt = self
             .shard_conn(shard)
             .prepare_cached("SELECT hash, refs FROM entry_blobs WHERE cache_key = ?1")?;
@@ -8811,7 +8923,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     ) -> Result<RemovalAttempt> {
         let entry_dir = self.entry_dir(cache_key);
         let meta_path = entry_dir.join("meta.json");
-        let removal_shard = self.locate_shard_index(cache_key);
+        let removal_shard = self.locate_shard_index(cache_key)?;
 
         // Load the blob hashes this entry references. If `meta.json` can't be
         // parsed (a crash can leave it zero-filled) or is settled missing, the
@@ -9145,17 +9257,12 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let cleanup_txs: Vec<rusqlite::Transaction<'_>> = {
             let mut txs = Vec::with_capacity(self.shard_count());
             for conn in self.shard_conns() {
-                let shard_tx = rusqlite::Transaction::new_unchecked(
-                    conn,
-                    rusqlite::TransactionBehavior::Immediate,
-                )?;
+                let shard_tx = self.begin_immediate_writer_on(conn)?;
                 shard_tx.execute("UPDATE entries SET cache_key = cache_key WHERE 1 = 0", [])?;
                 txs.push(shard_tx);
             }
             txs
         };
-        let cleanup_tx = &cleanup_txs[removal_shard];
-
         if let Some(hook) = before_dir_cleanup {
             hook();
         }
@@ -9164,11 +9271,20 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // and this lock. The directory then belongs to the new generation:
         // leave it untouched. Its blob adoption also re-inserted any of our
         // zero-ref rows it needed, which the per-blob guard below observes.
-        let republished: i64 = cleanup_tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM entries WHERE cache_key = ?1)",
-            params![cache_key],
-            |row| row.get(0),
-        )?;
+        // A legacy row removed from one shard can be republished on the key's
+        // home shard, so every shard lock must be checked, not only the shard
+        // the removal came from.
+        let mut republished: i64 = 0;
+        for shard_tx in &cleanup_txs {
+            republished |= shard_tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE cache_key = ?1)",
+                params![cache_key],
+                |row| row.get::<_, i64>(0),
+            )?;
+            if republished != 0 {
+                break;
+            }
+        }
 
         // What the pass takes out of the store's names, removed from disk once
         // the lock is free again (see [`EvictedTrash`]).
@@ -9272,13 +9388,16 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn insert_entry_row_for_test(&self, cache_key: &str) {
-        self.shard_conn(self.locate_shard_index(cache_key))
-            .execute(
-                "INSERT OR REPLACE INTO entries (cache_key, crate_name, size, committed) \
+        self.shard_conn(
+            self.locate_shard_index(cache_key)
+                .expect("test shard lookup"),
+        )
+        .execute(
+            "INSERT OR REPLACE INTO entries (cache_key, crate_name, size, committed) \
                  VALUES (?1, 'test', 1, 1)",
-                params![cache_key],
-            )
-            .expect("test entry row insert");
+            params![cache_key],
+        )
+        .expect("test entry row insert");
     }
 
     /// Test-only: backdate an entry's `last_accessed` (via a SQLite datetime
@@ -9287,12 +9406,15 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn set_last_accessed_for_test(&self, cache_key: &str, sql_modifier: &str) {
-        self.shard_conn(self.locate_shard_index(cache_key))
-            .execute(
-                "UPDATE entries SET last_accessed = datetime('now', ?2) WHERE cache_key = ?1",
-                params![cache_key, sql_modifier],
-            )
-            .unwrap();
+        self.shard_conn(
+            self.locate_shard_index(cache_key)
+                .expect("test shard lookup"),
+        )
+        .execute(
+            "UPDATE entries SET last_accessed = datetime('now', ?2) WHERE cache_key = ?1",
+            params![cache_key, sql_modifier],
+        )
+        .unwrap();
     }
 
     /// Test-only: delete a file that may share a blob's blocks (a `put`
@@ -9454,7 +9576,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         meta: &EntryMeta,
         after_preflight: impl FnOnce(),
     ) -> Result<bool> {
-        let migrate_shard = self.locate_shard_index(&meta.cache_key);
+        let migrate_shard = self.locate_shard_index(&meta.cache_key)?;
         let tx = rusqlite::Transaction::new_unchecked(
             self.shard_conn(migrate_shard),
             rusqlite::TransactionBehavior::Immediate,

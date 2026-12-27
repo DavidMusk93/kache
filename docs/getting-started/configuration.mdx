@@ -424,9 +424,11 @@ reconciliation, and blob cleanup coordinate across shards, and cleanup takes
 every shard lock in ascending shard order. Lookups check the key's home shard
 first and then existing shards, so rows created before sharding was enabled or
 before the count increased remain reachable. Use one shard count for every
-process that opens a store and restart the daemon after changing it; lowering
-the count hides rows stored in higher-numbered shard files, so clear the store
-or keep at least the previous count. The default is `1`.
+process that opens a store and restart the daemon after changing it. Opening
+a store with fewer shards than existing `index.db.shard-<n>` files is refused
+rather than hiding those rows, because an orphan sweep could otherwise delete
+blobs they still reference. Clear the store or keep at least the previous
+count. The default is `1`.
 
 `KACHE_MAX_ENTRIES` and `KACHE_MAX_ENTRY_BYTES` bound local store growth. A
 refused put is not an error: the compile still succeeds, the entry is not

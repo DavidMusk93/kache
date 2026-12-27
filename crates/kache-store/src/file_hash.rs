@@ -260,6 +260,19 @@ impl<'db> FileHashCache<'db> {
         }
     }
 
+    /// Every index connection in shard order: the primary connection first,
+    /// then any additional shards.
+    pub(crate) fn index_connections(&self) -> Vec<&Connection> {
+        match self {
+            Self::Borrowed(db) => vec![db],
+            Self::BorrowedSharded { primary, shards } => {
+                std::iter::once(*primary).chain(shards.iter()).collect()
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Owned(db) => vec![db],
+        }
+    }
+
     /// The memoised hash for `fingerprint`: a row whose whole stamp matches,
     /// recorded under [`FILE_HASH_RULE`] or a later rule, in this boot
     /// ([`memo_rows_valid_since`]).

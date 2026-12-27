@@ -167,21 +167,94 @@ pub(crate) fn compact_sparse_index_on(db: &Connection) -> anyhow::Result<Option<
 }
 
 impl FileHashCache<'_> {
+    /// Page accounting summed across every index shard. All shards are created
+    /// with the same page size; a mismatch is reported as an error instead of
+    /// silently mixing bytes from different page sizes.
     pub fn index_page_stats(&self) -> rusqlite::Result<IndexPageStats> {
-        index_page_stats(self.db())
+        let mut total = IndexPageStats {
+            pages: 0,
+            free_pages: 0,
+            page_size: 0,
+        };
+        for (index, db) in self.index_connections().into_iter().enumerate() {
+            let part = index_page_stats(db)?;
+            if index == 0 {
+                total.page_size = part.page_size;
+            } else if part.page_size != total.page_size {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                    Some(format!(
+                        "index shard {index} page_size {} differs from shard 0 page_size {}",
+                        part.page_size, total.page_size
+                    )),
+                ));
+            }
+            total.pages = total.pages.saturating_add(part.pages);
+            total.free_pages = total.free_pages.saturating_add(part.free_pages);
+        }
+        Ok(total)
     }
 
-    /// VACUUM the index when its freelist is large. Index reads continue
+    /// VACUUM every index shard whose freelist is large. Index reads continue
     /// while it runs but writes wait, so callers pick a quiet moment; a
     /// contended index reports `Busy` instead of failing.
     pub fn compact_index(&self) -> anyhow::Result<IndexCompaction> {
-        compact_index_on(self.db())
+        let mut compacted: Option<(u64, u64)> = None;
+        let mut busy = false;
+        let mut insufficient: Option<(u64, u64)> = None;
+        for db in self.index_connections() {
+            match compact_index_on(db)? {
+                IndexCompaction::Compacted { before, after } => {
+                    let (total_before, total_after) = compacted.unwrap_or((0, 0));
+                    compacted = Some((
+                        total_before.saturating_add(before),
+                        total_after.saturating_add(after),
+                    ));
+                }
+                IndexCompaction::Busy => busy = true,
+                IndexCompaction::InsufficientSpace { needed, free } => {
+                    insufficient.get_or_insert((needed, free));
+                }
+                IndexCompaction::NotNeeded => {}
+            }
+        }
+        Ok(if let Some((before, after)) = compacted {
+            IndexCompaction::Compacted { before, after }
+        } else if let Some((needed, free)) = insufficient {
+            IndexCompaction::InsufficientSpace { needed, free }
+        } else if busy {
+            IndexCompaction::Busy
+        } else {
+            IndexCompaction::NotNeeded
+        })
     }
 
     /// `compact_index` for explicit repair: anything short of a compaction
-    /// that was needed is an error the user can read.
+    /// that was needed is an error the user can read. Every shard is attempted
+    /// before the first error is returned so earlier shards still make
+    /// progress.
     pub fn compact_sparse_index(&self) -> anyhow::Result<Option<(u64, u64)>> {
-        compact_sparse_index_on(self.db())
+        let mut compacted: Option<(u64, u64)> = None;
+        let mut first_error: Option<anyhow::Error> = None;
+        for db in self.index_connections() {
+            match compact_sparse_index_on(db) {
+                Ok(Some((before, after))) => {
+                    let (total_before, total_after) = compacted.unwrap_or((0, 0));
+                    compacted = Some((
+                        total_before.saturating_add(before),
+                        total_after.saturating_add(after),
+                    ));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(compacted)
     }
 }
 

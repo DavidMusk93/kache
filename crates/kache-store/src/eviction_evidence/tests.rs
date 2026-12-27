@@ -300,3 +300,24 @@ fn logical_gib_normalization_changes_both_cost_bounds() {
     c.known_cost_logical_bytes = 536_870_912;
     assert_eq!(c.demanded_cost_ms_per_logical_gib(), Some((1800.0, 3600.0)));
 }
+
+#[test]
+fn entry_hit_stats_aggregates_duplicate_keys_across_shards() {
+    let shard0 = database();
+    let shard1 = database();
+    hit(&shard0, "dup", 100, 2);
+    hit(&shard1, "dup", 250, 3);
+    hit(&shard1, "only-b", 200, 1);
+    let stats = entry_hit_stats(
+        &[&shard0, &shard1],
+        &[
+            "dup".to_string(),
+            "only-b".to_string(),
+            "missing".to_string(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(stats.get("dup"), Some(&(5, Some(250))));
+    assert_eq!(stats.get("only-b"), Some(&(1, Some(200))));
+    assert!(!stats.contains_key("missing"));
+}
