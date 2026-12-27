@@ -21,17 +21,23 @@ impl<P: crate::ArtifactPolicy> ArtifactStore<P> {
     fn rustc_entries(&self, version: &str) -> Result<Vec<(String, u64, String)>> {
         // A release selects all its builds; a complete identity selects only
         // that build. Use a word boundary, so 1.9.0 cannot select 1.99.0.
-        let mut stmt = self.db.prepare(
-            "SELECT cache_key, size, rustc_version FROM entries
-             WHERE committed = 1 AND (rustc_version = ?1 OR
-                substr(rustc_version, 1, instr(rustc_version || ' ', ' ') - 1) = ?1)
-             ORDER BY cache_key",
-        )?;
-        Ok(stmt
-            .query_map(params![version], |row| {
-                Ok((row.get(0)?, row.get::<_, i64>(1)? as u64, row.get(2)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?)
+        let mut entries: Vec<(String, u64, String)> = Vec::new();
+        for shard in 0..self.shard_count() {
+            let mut stmt = self.shard_conn(shard).prepare(
+                "SELECT cache_key, size, rustc_version FROM entries
+                 WHERE committed = 1 AND (rustc_version = ?1 OR
+                    substr(rustc_version, 1, instr(rustc_version || ' ', ' ') - 1) = ?1)
+                 ORDER BY cache_key",
+            )?;
+            let rows = stmt
+                .query_map(params![version], |row| {
+                    Ok((row.get(0)?, row.get::<_, i64>(1)? as u64, row.get(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            entries.extend(rows);
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(entries)
     }
 
     /// Preview one release or exact first-line compiler identity. Entries
@@ -48,11 +54,17 @@ impl<P: crate::ArtifactPolicy> ArtifactStore<P> {
             entries: selected.len(),
             bytes,
             versions: versions.into_iter().collect(),
-            unknown_entries: self.db.query_row(
-                "SELECT COUNT(*) FROM entries WHERE committed = 1 AND rustc_version IS NULL",
-                [],
-                |row| row.get::<_, i64>(0),
-            )? as usize,
+            unknown_entries: {
+                let mut total = 0usize;
+                for shard in 0..self.shard_count() {
+                    total += self.shard_conn(shard).query_row(
+                        "SELECT COUNT(*) FROM entries WHERE committed = 1 AND rustc_version IS NULL",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )? as usize;
+                }
+                total
+            },
         })
     }
 

@@ -4,7 +4,7 @@
 //! prune stay in the file until a VACUUM. The daemon runs that VACUUM when
 //! the machine looks quiet, with a bounded fallback for hosts that never are.
 
-use crate::cache_key::{IndexCompaction, IndexPageStats};
+use crate::cache_key::IndexCompaction;
 use crate::config::Config;
 use crate::maintenance::{Trigger, is_quiet, unix_now_secs};
 use crate::store::Store;
@@ -137,23 +137,37 @@ pub(crate) fn decide_at_shutdown(
 }
 
 impl Trigger<'_> {
+    #[cfg(test)]
     fn decide(
         self,
-        stats: &IndexPageStats,
+        stats: &crate::cache_key::IndexPageStats,
+        permits: Option<u32>,
+        over_threshold_for: Duration,
+    ) -> Decision {
+        self.decide_with_threshold(
+            stats.should_compact(),
+            stats.live_bytes(),
+            permits,
+            over_threshold_for,
+        )
+    }
+
+    fn decide_with_threshold(
+        self,
+        should_compact: bool,
+        live_bytes: u64,
         permits: Option<u32>,
         over_threshold_for: Duration,
     ) -> Decision {
         match self {
             Trigger::Periodic(_) => decide(
-                stats.should_compact(),
+                should_compact,
                 permits,
                 self.idle_for(),
                 over_threshold_for,
-                stats.live_bytes(),
+                live_bytes,
             ),
-            Trigger::Shutdown => {
-                decide_at_shutdown(stats.should_compact(), permits, stats.live_bytes())
-            }
+            Trigger::Shutdown => decide_at_shutdown(should_compact, permits, live_bytes),
         }
     }
 }
@@ -277,16 +291,17 @@ fn attempt(config: &Config, trigger: Trigger<'_>, now: u64) -> anyhow::Result<Ou
     // Own connection, like GC: a VACUUM must not sit on the daemon's Store
     // mutex.
     let store = Store::open(config)?;
-    let index = store.file_hash_cache();
-    let stats = index.index_page_stats()?;
-    let over_for = if stats.should_compact() {
+    let stats = store.index_page_stats()?;
+    let should_compact = store.index_should_compact()?;
+    let over_for = if should_compact {
         observe_over_threshold(cache_dir, now)
     } else {
         Duration::ZERO
     };
     let decide = || {
-        trigger.decide(
-            &stats,
+        trigger.decide_with_threshold(
+            should_compact,
+            stats.live_bytes(),
             crate::scheduler::permits_in_use(cache_dir),
             over_for,
         )
@@ -302,10 +317,8 @@ fn attempt(config: &Config, trigger: Trigger<'_>, now: u64) -> anyhow::Result<Ou
         Ok(mode) => mode,
         Err(outcome) => return Ok(outcome),
     };
-    index
-        .db()
-        .pragma_update(None, "busy_timeout", mode.busy_timeout_ms())?;
-    let result = index.compact_index()?;
+    store.set_index_busy_timeout(mode.busy_timeout_ms())?;
+    let result = store.compact_index()?;
     if matches!(
         result,
         IndexCompaction::Compacted { .. } | IndexCompaction::NotNeeded
@@ -341,6 +354,7 @@ pub(crate) fn run(config: &Config, trigger: Trigger<'_>) -> Option<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache_key::IndexPageStats;
     use crate::maintenance::{QUIET_AFTER, RequestClock};
     #[cfg(unix)]
     use crate::store::StoreLock;

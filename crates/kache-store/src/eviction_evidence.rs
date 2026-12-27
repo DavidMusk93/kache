@@ -119,10 +119,22 @@ fn observe(
 /// Only sweeps of the current live policy count: victims of an earlier
 /// ranking say nothing about this one.
 ///
-/// One SELECT gives all cohorts the same SQLite read snapshot. No migrations,
-/// backfills, pruning or access stamps are performed by this reader.
+/// All queries run against `aux`, which owns the eviction tombstones and
+/// shadow-victim rows. When the index is sharded, `entries` is split across
+/// `entry_shards`, so the shadow-victim rows are joined with entry hit counts
+/// read from every shard instead of SQL-joining one `entries` table.
+#[cfg(test)]
 pub(crate) fn read(
     db: &Connection,
+    as_of_unix_secs: i64,
+    horizon_secs: u64,
+) -> Result<EvictionHorizonEvidence> {
+    read_with_entry_shards(db, &[db], as_of_unix_secs, horizon_secs)
+}
+
+pub(crate) fn read_with_entry_shards(
+    aux: &Connection,
+    entry_shards: &[&Connection],
     as_of_unix_secs: i64,
     horizon_secs: u64,
 ) -> Result<EvictionHorizonEvidence> {
@@ -137,23 +149,13 @@ pub(crate) fn read(
         horizon_secs,
         ..Default::default()
     };
-    let mut query = db.prepare(
+    let mut query = aux.prepare(
         "SELECT CASE shadow_would_evict WHEN 1 THEN 0 ELSE 1 END,
                 unixepoch(evicted_at), unixepoch(demanded_at), demanded_at IS NOT NULL,
                 size, compile_time_ms, NULL, NULL, 0
            FROM eviction_tombstones
           WHERE policy = ?1
-            AND shadow_policy = 'value-density' AND shadow_would_evict IN (0, 1)
-         UNION ALL
-         SELECT 2, unixepoch(sv.swept_at), unixepoch(t.demanded_at),
-                t.demanded_at IS NOT NULL, sv.size, sv.compile_time_ms,
-                CASE WHEN e.hit_count > sv.hit_count THEN unixepoch(e.last_accessed) END,
-                unixepoch(t.evicted_at), COALESCE(t.hit_count > sv.hit_count, 0)
-           FROM shadow_victims sv
-           LEFT JOIN entries e ON e.cache_key = sv.cache_key
-           LEFT JOIN eviction_tombstones t ON t.cache_key = sv.cache_key
-                                         AND t.evicted_at >= sv.swept_at
-          WHERE sv.live_policy = ?1 AND sv.shadow_policy = 'value-density'",
+            AND shadow_policy = 'value-density' AND shadow_would_evict IN (0, 1)",
     )?;
     let rows = query.query_map([crate::eviction::SIZE_PRESSURE_POLICY], |row| {
         Ok((
@@ -179,7 +181,109 @@ pub(crate) fn read(
         };
         observe(cohort, observation, kind == 2, as_of_unix_secs, horizon);
     }
+
+    // Shadow-only observations. Tombstones live beside `shadow_victims` in the
+    // auxiliary shard; entry hit counts come from whichever shard holds the
+    // key, so read the shadow rows first and resolve entries across shards.
+    struct ShadowRow {
+        key: String,
+        start: Option<i64>,
+        demand: Option<i64>,
+        has_demand: bool,
+        size: i64,
+        cost: i64,
+        tombstone_hit_count: i64,
+        later_eviction: Option<i64>,
+        victim_hit_count: i64,
+    }
+    let mut shadow_rows = Vec::new();
+    {
+        let mut shadow_query = aux.prepare(
+            "SELECT sv.cache_key, unixepoch(sv.swept_at), unixepoch(t.demanded_at),
+                    t.demanded_at IS NOT NULL, sv.size, sv.compile_time_ms,
+                    COALESCE(t.hit_count, 0), unixepoch(t.evicted_at), sv.hit_count
+               FROM shadow_victims sv
+               LEFT JOIN eviction_tombstones t ON t.cache_key = sv.cache_key
+                                             AND t.evicted_at >= sv.swept_at
+              WHERE sv.live_policy = ?1 AND sv.shadow_policy = 'value-density'",
+        )?;
+        let rows = shadow_query.query_map([crate::eviction::SIZE_PRESSURE_POLICY], |row| {
+            Ok(ShadowRow {
+                key: row.get(0)?,
+                start: row.get(1)?,
+                demand: row.get(2)?,
+                has_demand: row.get(3)?,
+                size: row.get(4)?,
+                cost: row.get(5)?,
+                tombstone_hit_count: row.get(6)?,
+                later_eviction: row.get(7)?,
+                victim_hit_count: row.get(8)?,
+            })
+        })?;
+        for row in rows {
+            shadow_rows.push(row?);
+        }
+    }
+    if !shadow_rows.is_empty() {
+        let keys: Vec<String> = shadow_rows.iter().map(|row| row.key.clone()).collect();
+        let entries = entry_hit_stats(entry_shards, &keys)?;
+        for row in shadow_rows {
+            let (entry_hits, entry_last_accessed) =
+                entries.get(&row.key).copied().unwrap_or((0, None));
+            let stamped_hit = (entry_hits > row.victim_hit_count)
+                .then_some(entry_last_accessed)
+                .flatten();
+            observe(
+                &mut report.shadow_only,
+                Observation {
+                    start: row.start,
+                    demand: row.demand,
+                    has_demand: row.has_demand,
+                    size: row.size,
+                    cost: row.cost,
+                    stamped_hit,
+                    later_eviction: row.later_eviction,
+                    later_hit_count_rose: row.tombstone_hit_count > row.victim_hit_count,
+                },
+                true,
+                as_of_unix_secs,
+                horizon,
+            );
+        }
+    }
     Ok(report)
+}
+
+/// Entry hit count and last-access unix time for `keys`, aggregated across all
+/// index shards. Missing keys are absent from the map.
+pub(crate) fn entry_hit_stats(
+    entry_shards: &[&Connection],
+    keys: &[String],
+) -> Result<std::collections::HashMap<String, (i64, Option<i64>)>> {
+    const CHUNK: usize = 500;
+    let mut stats = std::collections::HashMap::new();
+    for chunk in keys.chunks(CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT cache_key, hit_count, unixepoch(last_accessed)
+               FROM entries WHERE cache_key IN ({placeholders})"
+        );
+        for conn in entry_shards {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (key, hits, accessed) = row?;
+                stats.insert(key, (hits, accessed));
+            }
+        }
+    }
+    Ok(stats)
 }
 
 #[cfg(test)]

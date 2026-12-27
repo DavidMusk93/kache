@@ -6,7 +6,7 @@ use std::path::Path;
 
 pub(super) fn checks(config: &Config) -> Vec<Check> {
     let mut checks = vec![
-        access_check(&config.cache_dir, &config.index_db_path()),
+        access_check_paths(&config.cache_dir, &config.index_db_paths()),
         index_mode_check(config.index_mode),
     ];
     #[cfg(unix)]
@@ -186,8 +186,13 @@ fn unit_pruning_result(days: u64, dir: &Path, support: crate::unit_prune::Suppor
     }
 }
 
+#[cfg(test)]
 fn access_check(cache_dir: &Path, index: &Path) -> Check {
-    let result = probe_access(cache_dir, index);
+    access_check_paths(cache_dir, &[index.to_path_buf()])
+}
+
+fn access_check_paths(cache_dir: &Path, indexes: &[std::path::PathBuf]) -> Check {
+    let result = probe_access(cache_dir, indexes);
     let pass = result.is_ok();
     Check {
         label: "Store access",
@@ -207,7 +212,7 @@ fn access_check(cache_dir: &Path, index: &Path) -> Check {
 
 /// Exercise access with OS calls rather than interpreting Unix mode bits or
 /// Windows ACLs. Never create, truncate or write a SQLite file.
-fn probe_access(cache_dir: &Path, index: &Path) -> Result<usize> {
+fn probe_access(cache_dir: &Path, indexes: &[std::path::PathBuf]) -> Result<usize> {
     let mut probe = tempfile::Builder::new()
         .prefix(".kache-doctor-")
         .tempfile_in(cache_dir)
@@ -220,21 +225,23 @@ fn probe_access(cache_dir: &Path, index: &Path) -> Result<usize> {
         .context("removing the temporary storage probe")?;
 
     let mut files = 0;
-    for suffix in ["", "-wal", "-shm"] {
-        let mut path = index.as_os_str().to_os_string();
-        path.push(suffix);
-        let path = std::path::PathBuf::from(path);
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-        {
-            Ok(_) => files += 1,
-            // SQLite can create missing sidecars and a missing index.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("opening {} read/write", path.display()));
+    for index in indexes {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path = index.as_os_str().to_os_string();
+            path.push(suffix);
+            let path = std::path::PathBuf::from(path);
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(_) => files += 1,
+                // SQLite can create missing sidecars and a missing index.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("opening {} read/write", path.display()));
+                }
             }
         }
     }

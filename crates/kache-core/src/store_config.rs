@@ -123,7 +123,16 @@ pub struct Config {
     pub max_entries: u64,
     /// Maximum bytes one entry may hold; `0` is unlimited.
     pub max_entry_bytes: u64,
+    /// Number of local SQLite index shards, `1..=MAX_INDEX_SHARDS`. One keeps
+    /// the single `index.db`; more split entries and blobs by cache-key hash
+    /// across independent writer locks. Default 1.
+    pub index_shards: usize,
 }
+
+/// Upper bound for [`Config::index_shards`]. Each shard is a separate SQLite
+/// connection and WAL, so more than this only multiplies open files and
+/// checkpoint work without reducing contention.
+pub const MAX_INDEX_SHARDS: usize = 64;
 
 impl From<&Config> for Config {
     fn from(config: &Config) -> Self {
@@ -142,6 +151,27 @@ impl Config {
 
     pub fn index_db_path(&self) -> PathBuf {
         self.cache_dir.join("index.db")
+    }
+
+    /// Effective shard count, clamped to the supported range.
+    pub fn effective_index_shards(&self) -> usize {
+        self.index_shards.clamp(1, MAX_INDEX_SHARDS)
+    }
+
+    /// Path of one index shard. Shard 0 keeps the historical `index.db` path;
+    /// extra shards sit beside it as `index.db.shard-<n>`.
+    pub fn index_db_path_for_shard(&self, shard: usize) -> PathBuf {
+        if shard == 0 {
+            self.index_db_path()
+        } else {
+            self.cache_dir.join(format!("index.db.shard-{shard}"))
+        }
+    }
+
+    pub fn index_db_paths(&self) -> Vec<PathBuf> {
+        (0..self.effective_index_shards())
+            .map(|shard| self.index_db_path_for_shard(shard))
+            .collect()
     }
 }
 
@@ -234,6 +264,7 @@ mod tests {
             index_lock_backoff_ms: 20,
             max_entries: 0,
             max_entry_bytes: 0,
+            index_shards: 1,
         };
         let second = Config {
             cache_dir: PathBuf::from("second/cache"),
@@ -258,5 +289,44 @@ mod tests {
                 .iter()
                 .all(|path| !first_paths.contains(path))
         );
+    }
+
+    #[test]
+    fn index_shards_clamp_and_name_extra_shards_beside_the_main_index() {
+        let base = Config {
+            cache_dir: PathBuf::from("cache"),
+            max_size: 1,
+            gc_evict_shared: false,
+            held_bytes_budget: HeldBytesBudget::default(),
+            upload_spool_max_jobs: 2,
+            deferred_durability: false,
+            index_mode: IndexMode::default(),
+            index_busy_timeout_ms: 5000,
+            index_lock_attempts: 3,
+            index_lock_backoff_ms: 20,
+            max_entries: 0,
+            max_entry_bytes: 0,
+            index_shards: 0,
+        };
+        assert_eq!(base.effective_index_shards(), 1);
+        assert_eq!(base.index_db_paths(), vec![base.index_db_path()]);
+
+        let sharded = Config {
+            index_shards: 4,
+            ..base.clone()
+        };
+        assert_eq!(sharded.effective_index_shards(), 4);
+        assert_eq!(sharded.index_db_path_for_shard(0), sharded.index_db_path());
+        assert_eq!(
+            sharded.index_db_path_for_shard(2),
+            PathBuf::from("cache/index.db.shard-2")
+        );
+        assert_eq!(sharded.index_db_paths().len(), 4);
+
+        let capped = Config {
+            index_shards: MAX_INDEX_SHARDS + 10,
+            ..base
+        };
+        assert_eq!(capped.effective_index_shards(), MAX_INDEX_SHARDS);
     }
 }

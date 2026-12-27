@@ -133,6 +133,7 @@ mod tests {
             index_lock_backoff_ms: 20,
             max_entries: 0,
             max_entry_bytes: 0,
+            index_shards: 1,
         })
         .unwrap();
         let files: Vec<_> = ["foo.wasm", "foo.rmeta", "foo.d", "foo.pdb"]

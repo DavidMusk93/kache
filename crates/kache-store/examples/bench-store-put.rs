@@ -1,5 +1,5 @@
 //! Concurrent put benchmark for the local store index.
-//! Usage: bench-store-put DIR THREADS PUTS SIZE_BYTES [deferred:0|1]
+//! Usage: bench-store-put DIR THREADS PUTS SIZE_BYTES [deferred:0|1] [shards:1]
 
 use kache_store::config::{Config, IndexMode};
 use kache_store::{ArtifactPolicy, ArtifactStore};
@@ -34,6 +34,7 @@ fn main() -> anyhow::Result<()> {
     let puts: usize = args[3].parse()?;
     let size: usize = args[4].parse()?;
     let deferred: bool = args.get(5).map(|v| v == "1").unwrap_or(false);
+    let shards: usize = args.get(6).map(|v| v.parse()).transpose()?.unwrap_or(1);
     std::fs::create_dir_all(&dir)?;
     let config = Config {
         cache_dir: dir.clone(),
@@ -48,6 +49,7 @@ fn main() -> anyhow::Result<()> {
         index_lock_backoff_ms: 20,
         max_entries: 0,
         max_entry_bytes: 0,
+        index_shards: shards,
     };
     let config = Arc::new(config);
     let sources = dir.join("sources");
@@ -108,7 +110,7 @@ fn main() -> anyhow::Result<()> {
     let ok_n = ok.load(Ordering::Relaxed);
     let err_n = err.load(Ordering::Relaxed);
     println!(
-        "{{\"threads\":{threads},\"puts_per_thread\":{puts},\"size_bytes\":{size},\"deferred\":{deferred},\"ok\":{ok_n},\"err\":{err_n},\"elapsed_s\":{elapsed:.3},\"puts_per_s\":{:.1},\"mb_per_s\":{:.1},\"entries\":{}}}",
+        "{{\"threads\":{threads},\"puts_per_thread\":{puts},\"size_bytes\":{size},\"deferred\":{deferred},\"shards\":{shards},\"ok\":{ok_n},\"err\":{err_n},\"elapsed_s\":{elapsed:.3},\"puts_per_s\":{:.1},\"mb_per_s\":{:.1},\"entries\":{}}}",
         total / elapsed,
         bytes.load(Ordering::Relaxed) as f64 / 1e6 / elapsed,
         Store::open(&*config)?.entry_count()?

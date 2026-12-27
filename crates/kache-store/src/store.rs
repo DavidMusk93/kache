@@ -1827,7 +1827,12 @@ pub struct ArtifactStore<P: ArtifactPolicy> {
     policy: std::marker::PhantomData<P>,
     config: Config,
     options: StoreOptions,
+    /// Index shard 0. With `index_shards == 1` this is the whole index; with
+    /// more shards it also owns the auxiliary tables (file hashes, predictions,
+    /// tombstones, target roots) that are not partitioned by cache key.
     db: Connection,
+    /// Index shards `1..index_shards`. Empty for a single-shard store.
+    shard_dbs: Vec<Connection>,
     /// Write slice and pause for eviction sweeps: [`EVICTION_WRITE_SLICE`]
     /// and [`EVICTION_WRITE_PAUSE`] outside tests.
     eviction_pacing: (Duration, Duration),
@@ -3241,6 +3246,8 @@ fn positive_or_none(value: i64) -> Option<u64> {
     (value > 0).then_some(value as u64)
 }
 
+type ShardedAuthoritativeBlobIndexes = (Vec<AuthoritativeBlobIndex>, Vec<(usize, String)>);
+
 impl<P: ArtifactPolicy> ArtifactStore<P> {
     pub fn open(config: impl Into<Config>) -> Result<Self> {
         Self::open_with_options(
@@ -3257,19 +3264,29 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         fs::create_dir_all(&store_dir)
             .with_context(|| format!("creating store directory {}", store_dir.display()))?;
 
-        let db_path = config.index_db_path();
-        let (db, recovered) = open_index_db_reporting_recovery_with_timeout(
-            &db_path,
-            config.index_mode,
-            config.index_busy_timeout_ms,
-        )
-        .with_context(|| index_open_failure_context(&db_path))?;
+        let db_paths = config.index_db_paths();
+        let mut opened = Vec::with_capacity(db_paths.len());
+        let mut recovered = false;
+        for db_path in &db_paths {
+            let (db, shard_recovered) = open_index_db_reporting_recovery_with_timeout(
+                db_path,
+                config.index_mode,
+                config.index_busy_timeout_ms,
+            )
+            .with_context(|| index_open_failure_context(db_path))?;
+            recovered |= shard_recovered;
+            opened.push(db);
+        }
+        let mut opened = opened.into_iter();
+        let db = opened.next().expect("at least one index shard");
+        let shard_dbs: Vec<Connection> = opened.collect();
 
         let store = Self {
             policy: std::marker::PhantomData,
             config: config.clone(),
             options,
             db,
+            shard_dbs,
             eviction_pacing: (EVICTION_WRITE_SLICE, EVICTION_WRITE_PAUSE),
             read_only: false,
         };
@@ -3343,58 +3360,66 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     }
 
     fn open_read_only_index(config: Config, options: StoreOptions, live_wal: bool) -> Result<Self> {
-        let db_path = config.index_db_path();
-        let missing_side = ["-wal", "-shm"].into_iter().find_map(|suffix| {
-            let side = index_sidecar_path(&db_path, suffix);
-            (!side.is_file()).then_some(side)
-        });
-        anyhow::ensure!(
-            db_path.is_file(),
-            "read-only store: no index at {}",
-            db_path.display()
-        );
-        if let Some(side) = missing_side {
-            // Closing even a read-only descriptor outside SQLite can drop
-            // this process's locks. Only an external store can be probed to
-            // see whether it uses rollback journaling.
-            let needs_side_files = if live_wal {
-                true
-            } else {
-                let mut header = [0u8; 20];
-                use std::io::Read;
-                let mut file = fs::File::open(&db_path).with_context(|| {
-                    format!("read-only store: no index at {}", db_path.display())
-                })?;
-                file.read_exact(&mut header).with_context(|| {
-                    format!(
-                        "read-only store: reading the header of {}",
-                        db_path.display()
-                    )
-                })?;
-                // Byte 18 of the SQLite header is the write version: 2 is WAL.
-                header[18] == 2
-            };
-            if needs_side_files {
-                anyhow::bail!(
-                    "read-only store: {} is in WAL mode and {} is missing (removed, or last \
-                     closed by a Kache that did not keep it); a read-only open would create \
-                     it",
-                    db_path.display(),
-                    side.display()
-                );
+        let db_paths = config.index_db_paths();
+        let mut opened = Vec::with_capacity(db_paths.len());
+        for db_path in &db_paths {
+            let missing_side = ["-wal", "-shm"].into_iter().find_map(|suffix| {
+                let side = index_sidecar_path(db_path, suffix);
+                (!side.is_file()).then_some(side)
+            });
+            anyhow::ensure!(
+                db_path.is_file(),
+                "read-only store: no index at {}",
+                db_path.display()
+            );
+            if let Some(side) = missing_side {
+                // Closing even a read-only descriptor outside SQLite can drop
+                // this process's locks. Only an external store can be probed to
+                // see whether it uses rollback journaling.
+                let needs_side_files = if live_wal {
+                    true
+                } else {
+                    let mut header = [0u8; 20];
+                    use std::io::Read;
+                    let mut file = fs::File::open(db_path).with_context(|| {
+                        format!("read-only store: no index at {}", db_path.display())
+                    })?;
+                    file.read_exact(&mut header).with_context(|| {
+                        format!(
+                            "read-only store: reading the header of {}",
+                            db_path.display()
+                        )
+                    })?;
+                    // Byte 18 of the SQLite header is the write version: 2 is WAL.
+                    header[18] == 2
+                };
+                if needs_side_files {
+                    anyhow::bail!(
+                        "read-only store: {} is in WAL mode and {} is missing (removed, or last \
+                         closed by a Kache that did not keep it); a read-only open would create \
+                         it",
+                        db_path.display(),
+                        side.display()
+                    );
+                }
             }
+            let db = open_index_db_readonly(db_path)?;
+            db.busy_timeout(Duration::from_secs(2))?;
+            // An index that cannot be read fails here, once, not as a miss per unit.
+            db.query_row("SELECT 1 FROM entries LIMIT 1", [], |_| Ok(()))
+                .optional()
+                .with_context(|| format!("read-only store: querying {}", db_path.display()))?;
+            opened.push(db);
         }
-        let db = open_index_db_readonly(&db_path)?;
-        db.busy_timeout(Duration::from_secs(2))?;
-        // An index that cannot be read fails here, once, not as a miss per unit.
-        db.query_row("SELECT 1 FROM entries LIMIT 1", [], |_| Ok(()))
-            .optional()
-            .with_context(|| format!("read-only store: querying {}", db_path.display()))?;
+        let mut opened = opened.into_iter();
+        let db = opened.next().expect("at least one index shard");
+        let shard_dbs: Vec<Connection> = opened.collect();
         Ok(Self {
             policy: std::marker::PhantomData,
             config,
             options,
             db,
+            shard_dbs,
             eviction_pacing: (EVICTION_WRITE_SLICE, EVICTION_WRITE_PAUSE),
             read_only: true,
         })
@@ -3413,6 +3438,93 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             );
         }
         Ok(())
+    }
+
+    /// Number of configured index shards (at least one).
+    fn shard_count(&self) -> usize {
+        self.shard_dbs.len() + 1
+    }
+
+    fn shard_conn(&self, shard: usize) -> &Connection {
+        if shard == 0 {
+            &self.db
+        } else {
+            &self.shard_dbs[shard - 1]
+        }
+    }
+
+    fn shard_conns(&self) -> Vec<&Connection> {
+        std::iter::once(&self.db)
+            .chain(self.shard_dbs.iter())
+            .collect()
+    }
+
+    /// Deterministic home shard for a cache key. Single-shard stores always
+    /// map to shard 0 so the historical code paths stay unchanged.
+    fn shard_index_for_key(&self, cache_key: &str) -> usize {
+        let count = self.shard_count();
+        if count <= 1 {
+            return 0;
+        }
+        let digest = blake3::hash(cache_key.as_bytes());
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&digest.as_bytes()[..8]);
+        (u64::from_le_bytes(bytes) as usize) % count
+    }
+
+    fn shard_has_key(&self, shard: usize, cache_key: &str) -> bool {
+        self.shard_conn(shard)
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE cache_key = ?1)
+                    OR EXISTS(SELECT 1 FROM entry_blobs WHERE cache_key = ?1)",
+                params![cache_key],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|found| found != 0)
+            .unwrap_or(false)
+    }
+
+    /// Shard that owns `cache_key`: its home shard when it has no row yet, or
+    /// whichever shard already holds a row for it (legacy rows after a shard
+    /// count change, or a single-shard store upgraded in place).
+    fn locate_shard_index(&self, cache_key: &str) -> usize {
+        let home = self.shard_index_for_key(cache_key);
+        if self.shard_count() <= 1 || self.shard_has_key(home, cache_key) {
+            return home;
+        }
+        for shard in 0..self.shard_count() {
+            if shard != home && self.shard_has_key(shard, cache_key) {
+                return shard;
+            }
+        }
+        home
+    }
+
+    fn committed_entry_count(&self) -> rusqlite::Result<u64> {
+        let mut total = 0u64;
+        for shard in 0..self.shard_count() {
+            let count: i64 = self.shard_conn(shard).query_row(
+                "SELECT count(*) FROM entries WHERE committed = 1",
+                [],
+                |row| row.get(0),
+            )?;
+            total = total.saturating_add(count.max(0) as u64);
+        }
+        Ok(total)
+    }
+
+    fn entry_exists_any_shard(&self, cache_key: &str) -> rusqlite::Result<bool> {
+        for shard in 0..self.shard_count() {
+            let exists: i64 = self.shard_conn(shard).query_row(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE cache_key = ?1)",
+                params![cache_key],
+                |row| row.get(0),
+            )?;
+            if exists != 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// [`Self::get`] on a read-only store: the same checks. What the read-write
@@ -3527,8 +3639,17 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     }
 
     /// Borrow the persistent memo without exposing the index connection.
+    /// With index shards the memo tables remain on shard 0, while
+    /// entry-presence lookups consult every shard.
     pub fn file_hash_cache(&self) -> crate::file_hash::FileHashCache<'_> {
-        crate::file_hash::FileHashCache::Borrowed(&self.db)
+        if self.shard_dbs.is_empty() {
+            crate::file_hash::FileHashCache::Borrowed(&self.db)
+        } else {
+            crate::file_hash::FileHashCache::BorrowedSharded {
+                primary: &self.db,
+                shards: &self.shard_dbs,
+            }
+        }
     }
 
     /// Store the input prediction for `identity`, first deleting the one
@@ -3573,7 +3694,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         }
 
         // Check if it's committed in the database
-        self.db
+        self.shard_conn(self.locate_shard_index(cache_key))
             .query_row(
                 "SELECT committed FROM entries WHERE cache_key = ?1",
                 params![cache_key],
@@ -3708,7 +3829,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if let Some(hook) = HIT_STATE_READ_HOOK.with(|slot| slot.borrow_mut().take()) {
             hook();
         }
-        self.db
+        self.shard_conn(self.locate_shard_index(cache_key))
             .prepare_cached(
                 "SELECT durable, unixepoch(last_accessed) FROM entries
                  WHERE cache_key = ?1 AND committed = 1",
@@ -3719,7 +3840,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
 
     fn stamp_hit_if_due(&self, cache_key: &str) -> rusqlite::Result<()> {
         // Another process can refresh the stamp while this process verifies blobs.
-        self.db
+        self.shard_conn(self.locate_shard_index(cache_key))
             .prepare_cached(
                 "UPDATE entries SET last_accessed = datetime('now'), hit_count = hit_count + 1
                  WHERE cache_key = ?1 AND committed = 1
@@ -3974,17 +4095,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // Usage limits checked before any staging or blob publication, so a
         // store at capacity refuses cheaply and leaves no orphan blobs.
         if self.config.max_entries > 0 {
-            let count: i64 = self.db.query_row(
-                "SELECT count(*) FROM entries WHERE committed = 1",
-                [],
-                |row| row.get(0),
-            )?;
-            let existing: i64 = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM entries WHERE cache_key = ?1)",
-                params![cache_key],
-                |row| row.get(0),
-            )?;
-            if count.max(0) as u64 >= self.config.max_entries && existing == 0 {
+            let count = self.committed_entry_count()?;
+            let existing = self.entry_exists_any_shard(cache_key)?;
+            if count >= self.config.max_entries && !existing {
                 put_result.skip = StorePutSkip::MaxEntries;
                 return Ok(put_result);
             }
@@ -4198,7 +4311,18 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // rematerialization, so a queue of compile stores can outlast one
         // busy_timeout window.
         let indexing = PutPart::start();
-        let tx = self.begin_immediate_writer()?;
+        // With multiple shards the global entry cap needs a cross-shard
+        // critical section so two puts on different shards cannot both pass
+        // the cap. The lock is only taken when the cap is enabled.
+        let _capacity_lock = if self.config.max_entries > 0 && self.shard_count() > 1 {
+            Some(StoreLock::acquire(
+                &self.config.store_dir().join("capacity.lock"),
+            )?)
+        } else {
+            None
+        };
+        let put_shard = self.locate_shard_index(cache_key);
+        let tx = self.begin_immediate_writer_on(self.shard_conn(put_shard))?;
         // Authoritative capacity check under the write lock: two puts that
         // both passed the pre-check must not both grow the store past the cap.
         if self.config.max_entries > 0 {
@@ -4208,11 +4332,23 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 |row| row.get(0),
             )?;
             if existing == 0 {
-                let count: i64 = tx.query_row(
-                    "SELECT count(*) FROM entries WHERE committed = 1",
-                    [],
-                    |row| row.get(0),
-                )?;
+                let count: i64 = if self.shard_count() <= 1 {
+                    tx.query_row(
+                        "SELECT count(*) FROM entries WHERE committed = 1",
+                        [],
+                        |row| row.get(0),
+                    )?
+                } else {
+                    let mut total = 0i64;
+                    for shard in 0..self.shard_count() {
+                        total += self.shard_conn(shard).query_row(
+                            "SELECT count(*) FROM entries WHERE committed = 1",
+                            [],
+                            |row| row.get::<_, i64>(0),
+                        )?;
+                    }
+                    total
+                };
                 if count.max(0) as u64 >= self.config.max_entries {
                     drop(tx);
                     put_result.skip = StorePutSkip::MaxEntries;
@@ -4418,8 +4554,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // Content verification above and the strict flush below stay outside it.
         let crate_type_str = meta.crate_types.join(",");
         let num_features = meta.features.len() as i64;
+        let import_shard = self.locate_shard_index(cache_key);
         let tx = rusqlite::Transaction::new_unchecked(
-            &self.db,
+            self.shard_conn(import_shard),
             rusqlite::TransactionBehavior::Immediate,
         )?;
         // A second download of a committed key (two daemons, a retried
@@ -4443,10 +4580,24 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             "INSERT OR REPLACE INTO entries (cache_key, crate_name, crate_type, profile, num_features, size, content_hash, compile_time_ms, key_schema, committed, durable, imported_at, compile_time_backfilled, rustc_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, unixepoch(), 1, ?11)",
             params![cache_key, meta.crate_name, crate_type_str, meta.profile, num_features, total_size as i64, content_hash, meta.compile_time_ms as i64, meta.key_schema, false, meta.rustc_version],
         )?;
-        if let Some(prediction) = prediction {
+        if import_shard == 0
+            && let Some(prediction) = prediction
+        {
             prediction.record(&tx)?;
         }
         tx.commit()?;
+        // Input predictions live on shard 0 only; record them separately when
+        // the entry's home shard is another shard.
+        if import_shard != 0
+            && let Some(prediction) = prediction
+        {
+            let prediction_tx = rusqlite::Transaction::new_unchecked(
+                &self.db,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            prediction.record(&prediction_tx)?;
+            prediction_tx.commit()?;
+        }
 
         // Remove downloaded duplicates whose content-addressed inode already
         // existed. The locked installation above preserves that winner.
@@ -4516,8 +4667,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // without weakening the production lock or relying on scheduler
         // sleeps.
         before_write_lock();
+        let discard_shard = self.locate_shard_index(cache_key);
         let tx = rusqlite::Transaction::new_unchecked(
-            &self.db,
+            self.shard_conn(discard_shard),
             rusqlite::TransactionBehavior::Immediate,
         )?;
         after_write_lock();
@@ -4632,74 +4784,82 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             }
         }
 
-        // Install missing blobs and register the batch under one writer lock.
-        // Preflight and the strict durability flush remain outside the lock.
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.db,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        let mut imported = 0usize;
+        // Install missing blobs and register the batch under one writer lock
+        // per shard. Preflight and the strict durability flush remain outside.
+        let mut by_shard: std::collections::BTreeMap<usize, Vec<&VerifiedRestoredEntry>> =
+            std::collections::BTreeMap::new();
         for entry in entries {
-            let meta = &entry.meta;
-            let total_size: u64 = meta.files.iter().map(|file| file.size).sum();
-            let crate_type = meta.crate_types.join(",");
-            let content_hash = compute_content_hash(&meta.files);
-            // An unfinished generation cannot win INSERT OR IGNORE. Keep its
-            // mappings until we release its references below.
-            tx.execute(
-                "DELETE FROM entries WHERE cache_key = ?1 AND committed = 0",
-                params![entry.cache_key],
-            )?;
-            let inserted = tx.execute(
-                "INSERT OR IGNORE INTO entries (cache_key, crate_name, crate_type, profile, num_features, size, content_hash, compile_time_ms, key_schema, committed, durable, imported_at, compile_time_backfilled, rustc_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, unixepoch(), 1, ?11)",
-                params![
-                    entry.cache_key,
-                    meta.crate_name,
-                    crate_type,
-                    meta.profile,
-                    meta.features.len() as i64,
-                    total_size as i64,
-                    content_hash,
-                    meta.compile_time_ms as i64,
-                    meta.key_schema,
-                    false,
-                    meta.rustc_version
-                ],
-            )?;
-            // A retried download can repair a missing CAS blob even when its
-            // committed row already exists. Keep its references unchanged.
-            let entry_dir = self.entry_dir(&entry.cache_key);
-            for file in &meta.files {
-                self.move_verified_blob(&entry_dir, file)?;
-            }
-            if inserted == 0 {
-                continue;
-            }
-            // This key had an unfinished row or none at all. Release its old
-            // mappings before counting the new files, preserving shared blobs
-            // even when an older importer failed to count every mapping.
-            release_entry_blob_refs(&tx, &entry.cache_key)?;
-
-            for file in &meta.files {
-                let added = tx.execute(
-                    "INSERT OR IGNORE INTO blobs (hash, size, refcount) VALUES (?1, ?2, 1)",
-                    params![file.hash, file.size as i64],
-                )?;
-                if added == 0 {
-                    tx.execute(
-                        "UPDATE blobs SET refcount = refcount + 1 WHERE hash = ?1",
-                        params![file.hash],
-                    )?;
-                }
-            }
-            record_entry_blobs(&tx, &entry.cache_key, &meta.files)?;
-            tx.execute(
-                "UPDATE entries SET committed = 1 WHERE cache_key = ?1",
-                params![entry.cache_key],
-            )?;
-            imported += 1;
+            let shard = self.locate_shard_index(&entry.cache_key);
+            by_shard.entry(shard).or_default().push(entry);
         }
-        tx.commit()?;
+        let mut imported = 0usize;
+        for (shard, batch) in by_shard {
+            let tx = rusqlite::Transaction::new_unchecked(
+                self.shard_conn(shard),
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            for entry in batch {
+                let meta = &entry.meta;
+                let total_size: u64 = meta.files.iter().map(|file| file.size).sum();
+                let crate_type = meta.crate_types.join(",");
+                let content_hash = compute_content_hash(&meta.files);
+                // An unfinished generation cannot win INSERT OR IGNORE. Keep its
+                // mappings until we release its references below.
+                tx.execute(
+                    "DELETE FROM entries WHERE cache_key = ?1 AND committed = 0",
+                    params![entry.cache_key],
+                )?;
+                let inserted = tx.execute(
+                    "INSERT OR IGNORE INTO entries (cache_key, crate_name, crate_type, profile, num_features, size, content_hash, compile_time_ms, key_schema, committed, durable, imported_at, compile_time_backfilled, rustc_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, unixepoch(), 1, ?11)",
+                    params![
+                        entry.cache_key,
+                        meta.crate_name,
+                        crate_type,
+                        meta.profile,
+                        meta.features.len() as i64,
+                        total_size as i64,
+                        content_hash,
+                        meta.compile_time_ms as i64,
+                        meta.key_schema,
+                        false,
+                        meta.rustc_version
+                    ],
+                )?;
+                // A retried download can repair a missing CAS blob even when its
+                // committed row already exists. Keep its references unchanged.
+                let entry_dir = self.entry_dir(&entry.cache_key);
+                for file in &meta.files {
+                    self.move_verified_blob(&entry_dir, file)?;
+                }
+                if inserted == 0 {
+                    continue;
+                }
+                // This key had an unfinished row or none at all. Release its old
+                // mappings before counting the new files, preserving shared blobs
+                // even when an older importer failed to count every mapping.
+                release_entry_blob_refs(&tx, &entry.cache_key)?;
+
+                for file in &meta.files {
+                    let added = tx.execute(
+                        "INSERT OR IGNORE INTO blobs (hash, size, refcount) VALUES (?1, ?2, 1)",
+                        params![file.hash, file.size as i64],
+                    )?;
+                    if added == 0 {
+                        tx.execute(
+                            "UPDATE blobs SET refcount = refcount + 1 WHERE hash = ?1",
+                            params![file.hash],
+                        )?;
+                    }
+                }
+                record_entry_blobs(&tx, &entry.cache_key, &meta.files)?;
+                tx.execute(
+                    "UPDATE entries SET committed = 1 WHERE cache_key = ?1",
+                    params![entry.cache_key],
+                )?;
+                imported += 1;
+            }
+            tx.commit()?;
+        }
 
         for entry in entries {
             let entry_dir = self.entry_dir(&entry.cache_key);
@@ -4842,23 +5002,128 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         }
     }
 
+    fn committed_keys_by_shard(&self) -> Result<Vec<(usize, String)>> {
+        let mut out = Vec::new();
+        for shard in 0..self.shard_count() {
+            let keys: Vec<String> = self
+                .shard_conn(shard)
+                .prepare("SELECT cache_key FROM entries WHERE committed = 1 ORDER BY cache_key")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            out.extend(keys.into_iter().map(|key| (shard, key)));
+        }
+        Ok(out)
+    }
+
+    fn authoritative_blob_indexes_sharded(
+        &self,
+        drop_unverifiable: bool,
+    ) -> Result<ShardedAuthoritativeBlobIndexes> {
+        let mut expected: Vec<AuthoritativeBlobIndex> = (0..self.shard_count())
+            .map(|_| AuthoritativeBlobIndex::default())
+            .collect();
+        let mut global_sizes: std::collections::BTreeMap<String, i64> =
+            std::collections::BTreeMap::new();
+        let mut dropped = Vec::new();
+        for (shard, key) in self.committed_keys_by_shard()? {
+            let files = match self.verified_entry_files(&key) {
+                Ok(files) => files,
+                Err(error) if drop_unverifiable => {
+                    tracing::warn!("removing an entry that failed verification: {error:#}");
+                    dropped.push((shard, key));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            for file in files {
+                match global_sizes.entry(file.hash.clone()) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(file.size as i64);
+                    }
+                    std::collections::btree_map::Entry::Occupied(slot) => {
+                        if *slot.get() != file.size as i64 {
+                            anyhow::bail!(
+                                "blob {} has conflicting sizes in committed metadata",
+                                file.hash
+                            );
+                        }
+                    }
+                }
+                let index = &mut expected[shard];
+                *index
+                    .entry_mappings
+                    .entry((key.clone(), file.hash.clone()))
+                    .or_insert(0) += 1;
+                match index.blobs.entry(file.hash.clone()) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert((file.size as i64, 1));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                        let (size, refs) = slot.get_mut();
+                        if *size != file.size as i64 {
+                            anyhow::bail!(
+                                "blob {} has conflicting sizes in committed metadata",
+                                file.hash
+                            );
+                        }
+                        *refs += 1;
+                    }
+                }
+            }
+        }
+        Ok((expected, dropped))
+    }
+
     /// Verify that `entry_blobs` and `blobs` exactly match committed entry
     /// metadata. The write lock makes the filesystem/SQLite comparison stable.
     pub fn blob_index_drift(&self) -> Result<BlobIndexDrift> {
-        self.db.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| {
-            let (expected, _) = self.authoritative_blob_index(&self.db, false)?;
-            let actual = self.indexed_blob_graph(&self.db)?;
-            Ok(Self::compare_blob_indexes(&expected, &actual))
-        })();
-        match result {
-            Ok(drift) => {
-                self.db.execute_batch("COMMIT")?;
-                Ok(drift)
+        if self.shard_count() > 1 {
+            let mut txs = Vec::with_capacity(self.shard_count());
+            for shard in 0..self.shard_count() {
+                txs.push(rusqlite::Transaction::new_unchecked(
+                    self.shard_conn(shard),
+                    rusqlite::TransactionBehavior::Immediate,
+                )?);
             }
-            Err(error) => {
-                let _ = self.db.execute_batch("ROLLBACK");
-                Err(error)
+            let result = (|| -> Result<BlobIndexDrift> {
+                let (expected, _) = self.authoritative_blob_indexes_sharded(false)?;
+                let mut drift = BlobIndexDrift::default();
+                for (shard, tx) in txs.iter().enumerate() {
+                    let actual = self.indexed_blob_graph(tx)?;
+                    let part = Self::compare_blob_indexes(&expected[shard], &actual);
+                    drift.entry_mappings += part.entry_mappings;
+                    drift.blobs += part.blobs;
+                }
+                Ok(drift)
+            })();
+            match result {
+                Ok(drift) => {
+                    for tx in txs {
+                        tx.commit()?;
+                    }
+                    Ok(drift)
+                }
+                Err(error) => {
+                    drop(txs);
+                    Err(error)
+                }
+            }
+        } else {
+            self.db.execute_batch("BEGIN IMMEDIATE")?;
+            let result = (|| {
+                let (expected, _) = self.authoritative_blob_index(&self.db, false)?;
+                let actual = self.indexed_blob_graph(&self.db)?;
+                Ok(Self::compare_blob_indexes(&expected, &actual))
+            })();
+            match result {
+                Ok(drift) => {
+                    self.db.execute_batch("COMMIT")?;
+                    Ok(drift)
+                }
+                Err(error) => {
+                    let _ = self.db.execute_batch("ROLLBACK");
+                    Err(error)
+                }
             }
         }
     }
@@ -4867,7 +5132,18 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// reads, no `meta.json` and no write lock. See
     /// [`crate::BlobRefcountDrift`] for what it can and cannot see.
     pub fn blob_refcount_drift(&self) -> Result<crate::BlobRefcountDrift> {
-        Ok(crate::blob_refcount_drift(&self.db)?)
+        let mut total = crate::BlobRefcountDrift::default();
+        for shard in 0..self.shard_count() {
+            let part = crate::blob_refcount_drift(self.shard_conn(shard))?;
+            total.unowned += part.unowned;
+            total.unowned_bytes += part.unowned_bytes;
+            total.too_high += part.too_high;
+            total.too_high_bytes += part.too_high_bytes;
+            total.too_low += part.too_low;
+            total.too_low_bytes += part.too_low_bytes;
+            total.unindexed += part.unindexed;
+        }
+        Ok(total)
     }
 
     /// Rebuild only the derived blob graph from committed entry metadata.
@@ -4895,51 +5171,121 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         drop_unverifiable: bool,
     ) -> Result<(BlobIndexDrift, Vec<String>)> {
         self.refuse_write("reconcile the blob index")?;
-        self.db.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| -> Result<(BlobIndexDrift, Vec<String>)> {
-            let (expected, dropped) = self.authoritative_blob_index(&self.db, drop_unverifiable)?;
-            for key in &dropped {
-                self.db
-                    .execute("DELETE FROM entries WHERE cache_key = ?1", params![key])?;
-                let entry_dir = self.entry_dir(key);
-                if let Err(error) = fs::remove_dir_all(&entry_dir)
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(error).with_context(|| {
-                        format!("entry {key}: removing an entry that failed verification")
-                    });
+        if self.shard_count() > 1 {
+            let mut txs = Vec::with_capacity(self.shard_count());
+            for shard in 0..self.shard_count() {
+                txs.push(rusqlite::Transaction::new_unchecked(
+                    self.shard_conn(shard),
+                    rusqlite::TransactionBehavior::Immediate,
+                )?);
+            }
+            let result = (|| -> Result<(BlobIndexDrift, Vec<String>)> {
+                let (expected, dropped) =
+                    self.authoritative_blob_indexes_sharded(drop_unverifiable)?;
+                for (shard, key) in &dropped {
+                    txs[*shard]
+                        .execute("DELETE FROM entries WHERE cache_key = ?1", params![key])?;
+                    let entry_dir = self.entry_dir(key);
+                    if let Err(error) = fs::remove_dir_all(&entry_dir)
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(error).with_context(|| {
+                            format!("entry {key}: removing an entry that failed verification")
+                        });
+                    }
+                }
+                let mut drift = BlobIndexDrift::default();
+                let mut drifted_shards = Vec::new();
+                for (shard, tx) in txs.iter().enumerate() {
+                    let actual = self.indexed_blob_graph(tx)?;
+                    let part = Self::compare_blob_indexes(&expected[shard], &actual);
+                    if part.total() != 0 {
+                        drifted_shards.push(shard);
+                    }
+                    drift.entry_mappings += part.entry_mappings;
+                    drift.blobs += part.blobs;
+                }
+                if drift.total() != 0 {
+                    for shard in drifted_shards {
+                        let tx = &txs[shard];
+                        tx.execute("DELETE FROM entry_blobs", [])?;
+                        tx.execute("DELETE FROM blobs", [])?;
+                        for ((cache_key, hash), refs) in &expected[shard].entry_mappings {
+                            tx.execute(
+                                "INSERT INTO entry_blobs (cache_key, hash, refs) VALUES (?1, ?2, ?3)",
+                                params![cache_key, hash, refs],
+                            )?;
+                        }
+                        for (hash, (size, refcount)) in &expected[shard].blobs {
+                            tx.execute(
+                                "INSERT INTO blobs (hash, size, refcount) VALUES (?1, ?2, ?3)",
+                                params![hash, size, refcount],
+                            )?;
+                        }
+                    }
+                }
+                Ok((drift, dropped.into_iter().map(|(_, key)| key).collect()))
+            })();
+            match result {
+                Ok(outcome) => {
+                    for tx in txs {
+                        tx.commit()?;
+                    }
+                    Ok(outcome)
+                }
+                Err(error) => {
+                    drop(txs);
+                    Err(error)
                 }
             }
-            let actual = self.indexed_blob_graph(&self.db)?;
-            let drift = Self::compare_blob_indexes(&expected, &actual);
-            if drift.total() == 0 {
-                return Ok((drift, dropped));
-            }
+        } else {
+            self.db.execute_batch("BEGIN IMMEDIATE")?;
+            let result = (|| -> Result<(BlobIndexDrift, Vec<String>)> {
+                let (expected, dropped) =
+                    self.authoritative_blob_index(&self.db, drop_unverifiable)?;
+                for key in &dropped {
+                    self.db
+                        .execute("DELETE FROM entries WHERE cache_key = ?1", params![key])?;
+                    let entry_dir = self.entry_dir(key);
+                    if let Err(error) = fs::remove_dir_all(&entry_dir)
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(error).with_context(|| {
+                            format!("entry {key}: removing an entry that failed verification")
+                        });
+                    }
+                }
+                let actual = self.indexed_blob_graph(&self.db)?;
+                let drift = Self::compare_blob_indexes(&expected, &actual);
+                if drift.total() == 0 {
+                    return Ok((drift, dropped));
+                }
 
-            self.db.execute("DELETE FROM entry_blobs", [])?;
-            self.db.execute("DELETE FROM blobs", [])?;
-            for ((cache_key, hash), refs) in &expected.entry_mappings {
-                self.db.execute(
-                    "INSERT INTO entry_blobs (cache_key, hash, refs) VALUES (?1, ?2, ?3)",
-                    params![cache_key, hash, refs],
-                )?;
-            }
-            for (hash, (size, refcount)) in &expected.blobs {
-                self.db.execute(
-                    "INSERT INTO blobs (hash, size, refcount) VALUES (?1, ?2, ?3)",
-                    params![hash, size, refcount],
-                )?;
-            }
-            Ok((drift, dropped))
-        })();
-        match result {
-            Ok(outcome) => {
-                self.db.execute_batch("COMMIT")?;
-                Ok(outcome)
-            }
-            Err(error) => {
-                let _ = self.db.execute_batch("ROLLBACK");
-                Err(error)
+                self.db.execute("DELETE FROM entry_blobs", [])?;
+                self.db.execute("DELETE FROM blobs", [])?;
+                for ((cache_key, hash), refs) in &expected.entry_mappings {
+                    self.db.execute(
+                        "INSERT INTO entry_blobs (cache_key, hash, refs) VALUES (?1, ?2, ?3)",
+                        params![cache_key, hash, refs],
+                    )?;
+                }
+                for (hash, (size, refcount)) in &expected.blobs {
+                    self.db.execute(
+                        "INSERT INTO blobs (hash, size, refcount) VALUES (?1, ?2, ?3)",
+                        params![hash, size, refcount],
+                    )?;
+                }
+                Ok((drift, dropped))
+            })();
+            match result {
+                Ok(outcome) => {
+                    self.db.execute_batch("COMMIT")?;
+                    Ok(outcome)
+                }
+                Err(error) => {
+                    let _ = self.db.execute_batch("ROLLBACK");
+                    Err(error)
+                }
             }
         }
     }
@@ -5061,7 +5407,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let crate_type_str = meta.crate_types.join(",");
         let num_features = meta.features.len() as i64;
 
-        let tx = self.db.unchecked_transaction()?;
+        let rebuild_shard = self.locate_shard_index(cache_key);
+        let tx = self.shard_conn(rebuild_shard).unchecked_transaction()?;
         // Claim the entry row first. If it is already there, a concurrent or
         // earlier rebuild owns this entry's refcounts and we must not add more.
         let inserted = tx.execute(
@@ -5114,24 +5461,35 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         }
         let placeholders: Vec<&str> = crate_names.iter().map(|_| "?").collect();
         let sql = format!(
-            "SELECT cache_key, crate_name, compile_time_ms, size FROM entries WHERE committed = 1 AND crate_name IN ({}) ORDER BY last_accessed DESC",
+            "SELECT cache_key, crate_name, compile_time_ms, size, last_accessed FROM entries \
+             WHERE committed = 1 AND crate_name IN ({}) ORDER BY last_accessed DESC",
             placeholders.join(",")
         );
-        let mut stmt = self.db.prepare(&sql)?;
         let params: Vec<&dyn rusqlite::ToSql> = crate_names
             .iter()
             .map(|n| n as &dyn rusqlite::ToSql)
             .collect();
-        let rows = stmt.query_map(params.as_slice(), |row| {
-            let key: String = row.get(0)?;
-            let cn: String = row.get(1)?;
-            let compile_time_ms: i64 = row.get(2)?;
-            let size: i64 = row.get(3)?;
-            Ok((key, cn, compile_time_ms, size))
-        })?;
+        let mut rows: Vec<(String, String, i64, i64, String)> = Vec::new();
+        for shard in 0..self.shard_count() {
+            let mut stmt = self.shard_conn(shard).prepare(&sql)?;
+            let found = stmt
+                .query_map(params.as_slice(), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.extend(found);
+        }
+        if self.shard_count() > 1 {
+            rows.sort_by(|a, b| b.4.cmp(&a.4));
+        }
         let mut results = Vec::new();
-        for row in rows {
-            let (cache_key, crate_name, compile_time_ms, size) = row?;
+        for (cache_key, crate_name, compile_time_ms, size, _) in rows {
             let entry_dir = self.entry_dir(&cache_key);
             results.push(CrateHistoryEntry {
                 cache_key,
@@ -5669,11 +6027,15 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         now: std::time::SystemTime,
     ) -> Result<KeyLockSweepStats> {
         self.refuse_write("sweep key locks")?;
-        let live: std::collections::HashSet<String> = self
-            .db
-            .prepare("SELECT cache_key FROM entries")?
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for shard in 0..self.shard_count() {
+            let rows = self
+                .shard_conn(shard)
+                .prepare("SELECT cache_key FROM entries")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            live.extend(rows);
+        }
         // A live entry's lock is counted and kept.
         Ok(sweep_lock_dir(
             &self.config.store_dir(),
@@ -5745,12 +6107,20 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// outlast one `busy_timeout` window (5s). Each attempt waits out that
     /// window. A lock that stays taken still fails the put.
     fn begin_immediate_writer(&self) -> Result<rusqlite::Transaction<'_>> {
+        self.begin_immediate_writer_on(&self.db)
+    }
+
+    /// [`Self::begin_immediate_writer`] against one index shard.
+    fn begin_immediate_writer_on<'a>(
+        &self,
+        conn: &'a Connection,
+    ) -> Result<rusqlite::Transaction<'a>> {
         let started = std::time::Instant::now();
         let attempts = self.config.index_lock_attempts.max(1);
         let mut attempt = 1u32;
         loop {
             match rusqlite::Transaction::new_unchecked(
-                &self.db,
+                conn,
                 rusqlite::TransactionBehavior::Immediate,
             ) {
                 Ok(tx) => {
@@ -5786,12 +6156,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     fn finish_strict_durability(&self, cache_key: &str) -> Result<()> {
         if self.durable_writes() {
             self.flush_entry_durability(cache_key)?;
-            let durable: bool = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM entries
+            let durable: bool = self
+                .shard_conn(self.locate_shard_index(cache_key))
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM entries
                  WHERE cache_key = ?1 AND committed = 1 AND durable = 1)",
-                params![cache_key],
-                |row| row.get(0),
-            )?;
+                    params![cache_key],
+                    |row| row.get(0),
+                )?;
             anyhow::ensure!(
                 durable,
                 "entry remains pending after strict durability flush"
@@ -5804,7 +6176,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// this after [`Self::contains`] found the entry committed.
     fn entry_is_durable(&self, cache_key: &str) -> bool {
         match self
-            .db
+            .shard_conn(self.locate_shard_index(cache_key))
             .query_row(
                 "SELECT durable FROM entries WHERE cache_key = ?1",
                 params![cache_key],
@@ -5824,11 +6196,15 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
 
     /// Entries stored without an fsync that no flush has reached yet.
     pub fn pending_durability(&self) -> Result<u64> {
-        Ok(self.db.query_row(
-            "SELECT count(*) FROM entries WHERE committed = 1 AND durable = 0",
-            [],
-            |row| row.get::<_, i64>(0),
-        )? as u64)
+        let mut total = 0u64;
+        for shard in 0..self.shard_count() {
+            total += self.shard_conn(shard).query_row(
+                "SELECT count(*) FROM entries WHERE committed = 1 AND durable = 0",
+                [],
+                |row| row.get::<_, i64>(0),
+            )? as u64;
+        }
+        Ok(total)
     }
 
     /// Flush up to `limit` entries stored without an fsync: every blob and
@@ -5837,13 +6213,29 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// Returns how many entries were flushed.
     pub fn flush_durability(&self, limit: usize) -> Result<usize> {
         self.refuse_write("flush durability")?;
-        let keys: Vec<String> = {
+        let keys: Vec<String> = if self.shard_count() <= 1 {
             let mut stmt = self.db.prepare_cached(
                 "SELECT cache_key FROM entries WHERE committed = 1 AND durable = 0
                  ORDER BY created_at LIMIT ?1",
             )?;
             let rows = stmt.query_map(params![limit as i64], |row| row.get::<_, String>(0))?;
             rows.collect::<Result<_, _>>()?
+        } else {
+            let mut pending = Vec::new();
+            for shard in 0..self.shard_count() {
+                let mut stmt = self.shard_conn(shard).prepare(
+                    "SELECT cache_key, created_at FROM entries
+                     WHERE committed = 1 AND durable = 0
+                     ORDER BY created_at LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![limit as i64], |row| {
+                    Ok((row.get::<_, String>(1)?, row.get::<_, String>(0)?))
+                })?;
+                pending.extend(rows.collect::<Result<Vec<_>, _>>()?);
+            }
+            pending.sort();
+            pending.truncate(limit);
+            pending.into_iter().map(|(_, key)| key).collect()
         };
         let mut flushed = 0;
         for key in keys {
@@ -5867,8 +6259,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         before_promotion: impl FnOnce(),
     ) -> Result<bool> {
         self.refuse_write("flush entry durability")?;
+        let pending_shard = self.locate_shard_index(cache_key);
         let pending_hash: Option<String> = self
-            .db
+            .shard_conn(pending_shard)
             .query_row(
                 "SELECT content_hash FROM entries
                  WHERE cache_key = ?1 AND committed = 1 AND durable = 0",
@@ -5967,7 +6360,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         sync_file(&metadata_file).context("flushing entry metadata")?;
         crate::atomic::fsync_dir(&entry_dir).context("flushing entry directory")?;
         before_promotion();
-        let tx = self.begin_immediate_writer()?;
+        let tx = self.begin_immediate_writer_on(self.shard_conn(pending_shard))?;
         let current_hash: Option<String> = tx
             .query_row(
                 "SELECT content_hash FROM entries
@@ -6032,7 +6425,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let blob = self.blob_path(&cached.hash);
         let checked = (|| -> Result<fs::File> {
             let file = verify_durability_file(&blob, cached, sync_file, |path| {
-                let file = self.open_pending_blob(path, writer_guard)?;
+                let file = self.open_pending_blob(cache_key, path, writer_guard)?;
                 opened(path, &file);
                 Ok(file)
             })?;
@@ -6054,6 +6447,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
 
     fn open_pending_blob(
         &self,
+        cache_key: &str,
         path: &Path,
         writer_guard: Option<&rusqlite::Transaction<'_>>,
     ) -> Result<fs::File> {
@@ -6064,14 +6458,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         #[cfg(windows)]
         let _writer = if writer_guard.is_none() {
             Some(rusqlite::Transaction::new_unchecked(
-                &self.db,
+                self.shard_conn(self.locate_shard_index(cache_key)),
                 rusqlite::TransactionBehavior::Immediate,
             )?)
         } else {
             None
         };
         #[cfg(not(windows))]
-        let _ = writer_guard;
+        let _ = (cache_key, writer_guard);
         Ok(open_published_file(path)?)
     }
 
@@ -6079,14 +6473,112 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         entry_path_in_store_dir(&self.config.store_dir(), cache_key)
     }
 
+    /// Set the SQLite busy timeout on every index shard connection.
+    pub fn set_index_busy_timeout(&self, ms: u32) -> rusqlite::Result<()> {
+        for shard in 0..self.shard_count() {
+            self.shard_conn(shard)
+                .pragma_update(None, "busy_timeout", ms as i64)?;
+        }
+        Ok(())
+    }
+
+    /// Page accounting across every index shard. Single-shard stores return
+    /// the historical numbers unchanged.
+    pub fn index_page_stats(&self) -> rusqlite::Result<crate::file_hash::IndexPageStats> {
+        let mut pages = 0u64;
+        let mut free_pages = 0u64;
+        let mut page_size = 0u64;
+        for shard in 0..self.shard_count() {
+            let stats = crate::file_hash::index_page_stats(self.shard_conn(shard))?;
+            pages = pages.saturating_add(stats.pages);
+            free_pages = free_pages.saturating_add(stats.free_pages);
+            if page_size == 0 {
+                page_size = stats.page_size;
+            }
+        }
+        Ok(crate::file_hash::IndexPageStats {
+            pages,
+            free_pages,
+            page_size,
+        })
+    }
+
+    /// Whether any index shard's freelist is large enough to compact.
+    pub fn index_should_compact(&self) -> rusqlite::Result<bool> {
+        for shard in 0..self.shard_count() {
+            if crate::file_hash::index_page_stats(self.shard_conn(shard))?.should_compact() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Compact every shard whose freelist warrants a VACUUM. A busy or
+    /// insufficient-space shard is reported in preference to success so a
+    /// later maintenance tick retries it.
+    pub fn compact_index(&self) -> anyhow::Result<crate::file_hash::IndexCompaction> {
+        let mut busy = false;
+        let mut compacted = false;
+        let mut before_total = 0u64;
+        let mut after_total = 0u64;
+        for shard in 0..self.shard_count() {
+            match crate::index_compaction::compact_index_on(self.shard_conn(shard))? {
+                crate::file_hash::IndexCompaction::Compacted { before, after } => {
+                    compacted = true;
+                    before_total = before_total.saturating_add(before);
+                    after_total = after_total.saturating_add(after);
+                }
+                crate::file_hash::IndexCompaction::Busy => busy = true,
+                crate::file_hash::IndexCompaction::InsufficientSpace { needed, free } => {
+                    return Ok(crate::file_hash::IndexCompaction::InsufficientSpace {
+                        needed,
+                        free,
+                    });
+                }
+                crate::file_hash::IndexCompaction::NotNeeded => {}
+            }
+        }
+        if busy {
+            return Ok(crate::file_hash::IndexCompaction::Busy);
+        }
+        if compacted {
+            return Ok(crate::file_hash::IndexCompaction::Compacted {
+                before: before_total,
+                after: after_total,
+            });
+        }
+        Ok(crate::file_hash::IndexCompaction::NotNeeded)
+    }
+
+    /// [`Self::compact_index`] for explicit repair: anything short of a
+    /// compaction that was needed is an error the user can read.
+    pub fn compact_sparse_index(&self) -> anyhow::Result<Option<(u64, u64)>> {
+        let mut before_total = 0u64;
+        let mut after_total = 0u64;
+        let mut compacted = false;
+        for shard in 0..self.shard_count() {
+            if let Some((before, after)) =
+                crate::index_compaction::compact_sparse_index_on(self.shard_conn(shard))?
+            {
+                compacted = true;
+                before_total = before_total.saturating_add(before);
+                after_total = after_total.saturating_add(after);
+            }
+        }
+        Ok(compacted.then_some((before_total, after_total)))
+    }
+
     /// Calculate the total size of the store.
     pub fn total_size(&self) -> Result<u64> {
-        let size: i64 =
-            self.db
-                .query_row("SELECT COALESCE(SUM(size), 0) FROM entries", [], |row| {
-                    row.get(0)
-                })?;
-        Ok(size as u64)
+        let mut size = 0i64;
+        for shard in 0..self.shard_count() {
+            size += self.shard_conn(shard).query_row(
+                "SELECT COALESCE(SUM(size), 0) FROM entries",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+        }
+        Ok(size.max(0) as u64)
     }
 
     /// Registered blob content bytes: `SUM(blobs.size)`, each deduplicated
@@ -6098,31 +6590,75 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// dir: SQLite, meta.json files, and any blob whose best-effort unlink
     /// was deferred sit outside this sum.
     pub fn physical_size(&self) -> Result<u64> {
-        let size: i64 = self.db.query_row(PHYSICAL_SIZE, [], |row| row.get(0))?;
-        Ok(size as u64)
+        if self.shard_count() <= 1 {
+            let size: i64 = self.db.query_row(PHYSICAL_SIZE, [], |row| row.get(0))?;
+            return Ok(size as u64);
+        }
+        // A blob referenced by entries on several shards has a row on each;
+        // count each physical blob once.
+        let mut sizes = std::collections::HashMap::new();
+        for shard in 0..self.shard_count() {
+            let mut stmt = self
+                .shard_conn(shard)
+                .prepare("SELECT hash, size FROM blobs")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (hash, size) = row?;
+                sizes.entry(hash).or_insert(size);
+            }
+        }
+        Ok(sizes
+            .values()
+            .map(|size| (*size).max(0) as u64)
+            .sum::<u64>())
     }
 
     /// Every indexed blob of at least `min_size` bytes, as `(hash, size)`.
     /// One query, where listing the blob directories would stat every file.
     pub fn blobs_at_least(&self, min_size: u64) -> Result<Vec<(String, u64)>> {
-        let mut stmt = self.db.prepare(BLOBS_AT_LEAST)?;
-        let rows = stmt.query_map([i64::try_from(min_size).unwrap_or(i64::MAX)], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?;
-        let mut blobs = Vec::new();
-        for row in rows {
-            let (hash, size) = row?;
-            blobs.push((hash, u64::try_from(size).unwrap_or(0)));
+        if self.shard_count() <= 1 {
+            let mut stmt = self.db.prepare(BLOBS_AT_LEAST)?;
+            let rows = stmt.query_map([i64::try_from(min_size).unwrap_or(i64::MAX)], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            let mut blobs = Vec::new();
+            for row in rows {
+                let (hash, size) = row?;
+                blobs.push((hash, u64::try_from(size).unwrap_or(0)));
+            }
+            return Ok(blobs);
         }
-        Ok(blobs)
+        let mut blobs = std::collections::BTreeMap::new();
+        for shard in 0..self.shard_count() {
+            let mut stmt = self
+                .shard_conn(shard)
+                .prepare("SELECT hash, size FROM blobs WHERE size >= ?1")?;
+            let rows = stmt.query_map([i64::try_from(min_size).unwrap_or(i64::MAX)], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (hash, size) = row?;
+                blobs
+                    .entry(hash)
+                    .or_insert(u64::try_from(size).unwrap_or(0));
+            }
+        }
+        Ok(blobs.into_iter().collect())
     }
 
     /// Get the number of entries in the store.
     pub fn entry_count(&self) -> Result<usize> {
-        let count: i64 = self
-            .db
-            .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))?;
-        Ok(count as usize)
+        let mut count = 0usize;
+        for shard in 0..self.shard_count() {
+            count +=
+                self.shard_conn(shard)
+                    .query_row("SELECT COUNT(*) FROM entries", [], |row| {
+                        row.get::<_, i64>(0)
+                    })? as usize;
+        }
+        Ok(count)
     }
 
     /// Record which unit a freshly stored entry came from, by Cargo's
@@ -6142,13 +6678,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if unit.is_empty() && registry_package.is_none() {
             return Ok(());
         }
-        self.db.execute(
-            "UPDATE entries
+        self.shard_conn(self.locate_shard_index(cache_key))
+            .execute(
+                "UPDATE entries
                 SET unit_id = CASE WHEN ?2 = '' THEN unit_id ELSE ?2 END,
                     registry_package = COALESCE(?3, registry_package)
               WHERE cache_key = ?1",
-            params![cache_key, unit, registry_package],
-        )?;
+                params![cache_key, unit, registry_package],
+            )?;
         Ok(())
     }
 
@@ -6608,6 +7145,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         &self,
         origin: SweepOrigin,
     ) -> Result<Vec<crate::eviction::EntryFeatures>> {
+        if self.shard_count() > 1 {
+            return self.eviction_candidates_for_sharded(origin);
+        }
         // A test executable is recorded without a crate type. C and C++
         // objects have no profile either.
         let mut stmt = self.db.prepare(
@@ -7033,6 +7573,136 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         ))
     }
 
+    fn global_blob_refcounts(&self) -> Result<std::collections::HashMap<String, (i64, i64)>> {
+        let mut refcounts: std::collections::HashMap<String, (i64, i64)> =
+            std::collections::HashMap::new();
+        for shard in 0..self.shard_count() {
+            let mut stmt = self
+                .shard_conn(shard)
+                .prepare("SELECT hash, size, refcount FROM blobs")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (hash, size, refcount) = row?;
+                let entry = refcounts.entry(hash).or_insert((size, 0));
+                entry.0 = entry.0.max(size);
+                entry.1 += refcount;
+            }
+        }
+        Ok(refcounts)
+    }
+
+    fn eviction_candidates_for_sharded(
+        &self,
+        origin: SweepOrigin,
+    ) -> Result<Vec<crate::eviction::EntryFeatures>> {
+        let refcounts = self.global_blob_refcounts()?;
+        let live = self.live_registry_packages();
+        let mut candidates = Vec::new();
+        for shard in 0..self.shard_count() {
+            let conn = self.shard_conn(shard);
+            let mut blob_rows: std::collections::HashMap<String, Vec<(String, i64)>> =
+                std::collections::HashMap::new();
+            {
+                let mut stmt = conn.prepare("SELECT cache_key, hash, refs FROM entry_blobs")?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (key, hash, refs) = row?;
+                    blob_rows.entry(key).or_default().push((hash, refs));
+                }
+            }
+            let mut stmt = conn.prepare(
+                "SELECT cache_key, size, hit_count, content_hash, committed,
+                        (julianday('now') - julianday(last_accessed)) * 24.0,
+                        compile_time_ms,
+                        last_accessed >= datetime('now', ?1),
+                        COALESCE(imported_at >= unixepoch() - ?2, 0),
+                        registry_package,
+                        profile <> '' AND crate_type IN ('', 'bin')
+                            AND substr(crate_name, 1, 13) <> 'build_script_'
+                 FROM entries",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        format!("-{} seconds", EVICTION_IDLE_GRACE.as_secs()),
+                        origin.import_pin_secs()
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, bool>(4)?,
+                            row.get::<_, Option<f64>>(5)?,
+                            row.get::<_, i64>(6)?,
+                            row.get::<_, bool>(7)?,
+                            row.get::<_, bool>(8)?,
+                            row.get::<_, Option<String>>(9)?,
+                            row.get::<_, bool>(10)?,
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (
+                key,
+                size,
+                hit_count,
+                content_hash,
+                committed,
+                idle_hours,
+                compile_time_ms,
+                recently_accessed,
+                recently_imported,
+                registry_package,
+                executable,
+            ) in rows
+            {
+                let reclaimable_bytes = blob_rows.get(&key).map(|blobs| {
+                    blobs
+                        .iter()
+                        .filter(|(hash, refs)| {
+                            refcounts
+                                .get(hash)
+                                .is_some_and(|(_, total)| *total > 0 && *refs == *total)
+                        })
+                        .map(|(hash, _)| refcounts.get(hash).map_or(0, |(size, _)| *size).max(0))
+                        .sum::<i64>()
+                });
+                candidates.push(crate::eviction::EntryFeatures {
+                    key,
+                    size,
+                    hit_count,
+                    content_hash,
+                    committed,
+                    idle_hours: idle_hours.unwrap_or(0.0),
+                    compile_time_ms,
+                    reclaimable_bytes,
+                    recently_accessed,
+                    recently_imported,
+                    outdated: match (&live, registry_package) {
+                        (Some(live), Some(package)) => !live.contains(&package),
+                        _ => false,
+                    },
+                    executable,
+                });
+            }
+        }
+        Ok(candidates)
+    }
+
     /// Per entry, the bytes of blobs it holds the last reference to that a
     /// live file outside the store (a clone or hardlink in a target
     /// directory) holds as well. Unlinking those names frees no disk blocks.
@@ -7051,7 +7721,35 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             candidates.iter().map(|entry| entry.key.as_str()).collect();
         // Read every row first: the probes below touch the filesystem, and a
         // read statement left open across them would pin the WAL snapshot.
-        let last_refs = {
+        let last_refs = if self.shard_count() > 1 {
+            let refcounts = self.global_blob_refcounts()?;
+            let mut refs = Vec::new();
+            for shard in 0..self.shard_count() {
+                let mut stmt = self
+                    .shard_conn(shard)
+                    .prepare("SELECT cache_key, hash, refs FROM entry_blobs")?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (key, hash, held) = row?;
+                    if !keys.contains(key.as_str()) {
+                        continue;
+                    }
+                    let Some((size, total)) = refcounts.get(&hash) else {
+                        continue;
+                    };
+                    if holds_last_reference(*total, held) {
+                        refs.push((key, hash, *size, *total, held));
+                    }
+                }
+            }
+            refs
+        } else {
             let mut stmt = self.db.prepare(
                 "SELECT eb.cache_key, b.hash, b.size, b.refcount, eb.refs
                  FROM entry_blobs eb JOIN blobs b ON b.hash = eb.hash",
@@ -7108,6 +7806,45 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     }
 
     fn revision_pressure_policy(&self) -> Result<crate::eviction::RevisionPressurePolicy> {
+        if self.shard_count() > 1 {
+            let mut groups: std::collections::HashMap<(String, String), Vec<(String, String)>> =
+                std::collections::HashMap::new();
+            for shard in 0..self.shard_count() {
+                let mut stmt = self.shard_conn(shard).prepare(
+                    "SELECT cache_key, crate_name, unit_id, created_at FROM entries
+                      WHERE size >= ?1 AND committed = 1 AND profile = 'dev'
+                        AND unit_id <> '' AND registry_package IS NULL AND hit_count = 0",
+                )?;
+                let rows = stmt.query_map([crate::eviction::LARGE_REVISION_BYTES], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (key, crate_name, unit_id, created_at) = row?;
+                    groups
+                        .entry((crate_name, unit_id))
+                        .or_default()
+                        .push((created_at, key));
+                }
+            }
+            let mut superseded = std::collections::HashSet::new();
+            for entries in groups.values() {
+                for (created_at, key) in entries {
+                    let newer = entries
+                        .iter()
+                        .filter(|(other, _)| other > created_at)
+                        .count();
+                    if newer >= 2 {
+                        superseded.insert(key.clone());
+                    }
+                }
+            }
+            return Ok(crate::eviction::RevisionPressurePolicy { superseded });
+        }
         // Retain normal priority for the two newest versions and timestamp
         // ties. The inner lookup uses idx_entries_crate_unit.
         let mut stmt = self.db.prepare(
@@ -7199,15 +7936,21 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// this field. `kache gc --stale-schema` is the user's opt-in boundary.
     pub fn evict_stale_key_schemas(&self, current_schema: u32) -> Result<GcStats> {
         self.refuse_write("evict")?;
-        let keys = {
-            let mut stmt = self.db.prepare(
+        let mut keys = Vec::new();
+        for shard in 0..self.shard_count() {
+            let mut stmt = self.shard_conn(shard).prepare(
                 "SELECT cache_key FROM entries
                  WHERE committed = 1 AND key_schema != ?1
                  ORDER BY cache_key",
             )?;
-            stmt.query_map(params![current_schema], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
+            keys.extend(
+                stmt.query_map(params![current_schema], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+            );
+        }
+        if self.shard_count() > 1 {
+            keys.sort();
+        }
         let candidates = self.eviction_candidates()?;
         let by_key = candidates
             .iter()
@@ -7333,6 +8076,46 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // `blobs` table and unlink the unreferenced ones. `BEGIN IMMEDIATE`
         // takes the write lock up front so the unlinks serialize with any
         // `put`/`remove_entry` mutating the same blob.
+        if self.shard_count() > 1 {
+            let mut txs = Vec::with_capacity(self.shard_count());
+            for shard in 0..self.shard_count() {
+                txs.push(rusqlite::Transaction::new_unchecked(
+                    self.shard_conn(shard),
+                    rusqlite::TransactionBehavior::Immediate,
+                )?);
+            }
+            let result = (|| -> Result<()> {
+                let mut referenced = std::collections::HashSet::new();
+                for tx in &txs {
+                    let mut stmt = tx.prepare("SELECT hash FROM blobs")?;
+                    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                    for row in rows {
+                        referenced.insert(row?);
+                    }
+                }
+                for (hash, path, size) in &candidates {
+                    if referenced.contains(hash) {
+                        continue;
+                    }
+                    unlink_blob(path);
+                    stats.removed += 1;
+                    stats.bytes_reclaimed += *size;
+                }
+                Ok(())
+            })();
+            return match result {
+                Ok(()) => {
+                    for tx in txs {
+                        tx.commit()?;
+                    }
+                    Ok(stats)
+                }
+                Err(e) => {
+                    drop(txs);
+                    Err(e)
+                }
+            };
+        }
         self.db.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<()> {
             let referenced: std::collections::HashSet<String> = {
@@ -7367,13 +8150,16 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// Returns the number of entries updated.
     pub fn backfill_content_hashes(&self) -> Result<usize> {
         self.refuse_write("backfill content hashes")?;
-        let keys: Vec<String> = {
-            let mut stmt = self.db.prepare(
+        let mut keys: Vec<String> = Vec::new();
+        for shard in 0..self.shard_count() {
+            let mut stmt = self.shard_conn(shard).prepare(
                 "SELECT cache_key FROM entries WHERE content_hash IS NULL AND committed = 1",
             )?;
-            stmt.query_map([], |row| row.get(0))?
-                .collect::<Result<Vec<_>, _>>()?
-        };
+            keys.extend(
+                stmt.query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+            );
+        }
 
         let mut updated = 0;
         for key in &keys {
@@ -7382,7 +8168,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 && let Ok(meta) = serde_json::from_str::<EntryMeta>(&content)
             {
                 let content_hash = compute_content_hash(&meta.files);
-                self.db.execute(
+                self.shard_conn(self.locate_shard_index(key)).execute(
                     "UPDATE entries SET content_hash = ?1 WHERE cache_key = ?2",
                     params![content_hash, key],
                 )?;
@@ -7428,7 +8214,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// [`Self::backfill_entry_blobs`] with an explicit per-call bound.
     fn backfill_entry_blobs_limited(&self, limit: i64) -> Result<usize> {
         self.refuse_write("backfill blob references")?;
-        let keys: Vec<String> = {
+        let mut keys: Vec<String> = Vec::new();
+        if self.shard_count() <= 1 {
             let mut stmt = self.db.prepare(
                 "SELECT cache_key FROM entries
                  WHERE committed = 1
@@ -7436,9 +8223,26 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                  ORDER BY RANDOM()
                  LIMIT ?1",
             )?;
-            stmt.query_map(params![limit], |row| row.get(0))?
-                .collect::<Result<Vec<_>, _>>()?
-        };
+            keys.extend(
+                stmt.query_map(params![limit], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+            );
+        } else {
+            for shard in 0..self.shard_count() {
+                let mut stmt = self.shard_conn(shard).prepare(
+                    "SELECT cache_key FROM entries
+                     WHERE committed = 1
+                       AND cache_key NOT IN (SELECT cache_key FROM entry_blobs)
+                     ORDER BY RANDOM()
+                     LIMIT ?1",
+                )?;
+                keys.extend(
+                    stmt.query_map(params![limit], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                );
+            }
+            keys.truncate(limit.max(0) as usize);
+        }
 
         let mut updated = 0;
         for key in &keys {
@@ -7447,7 +8251,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 && let Ok(meta) = serde_json::from_str::<EntryMeta>(&content)
                 && !meta.files.is_empty()
             {
-                let tx = self.db.unchecked_transaction()?;
+                let key_shard = self.locate_shard_index(key);
+                let tx = self.shard_conn(key_shard).unchecked_transaction()?;
                 // Re-check under the write lock: a concurrent put/import may
                 // have registered this entry's rows since the SELECT above —
                 // and the entry row must still exist, or a concurrent removal
@@ -7569,7 +8374,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// on its later tombstone, or when its tombstone saw a request. Rows of
     /// unknown cost are left out, as in [`Self::shadow_demand_split`].
     pub fn shadow_counterfactual(&self) -> Result<ShadowCounterfactual> {
-        let row = self.db.query_row(
+        let live_row = self.db.query_row(
             "WITH shadowed AS (SELECT * FROM shadow_victims WHERE live_policy = ?1),
              since AS (SELECT MIN(swept_at) AS t FROM shadowed),
              live AS (
@@ -7577,17 +8382,6 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                  WHERE policy = ?1
                    AND shadow_policy = 'value-density' AND compile_time_ms > 0
                    AND evicted_at >= (SELECT t FROM since)
-             ),
-             own AS (
-                SELECT sv.size, sv.compile_time_ms,
-                       (COALESCE(e.hit_count, 0) > sv.hit_count
-                        OR COALESCE(t.hit_count, 0) > sv.hit_count
-                        OR t.demanded_at IS NOT NULL) AS demanded
-                  FROM shadowed sv
-                  LEFT JOIN entries e ON e.cache_key = sv.cache_key
-                  LEFT JOIN eviction_tombstones t
-                         ON t.cache_key = sv.cache_key AND t.evicted_at >= sv.swept_at
-                 WHERE sv.shadow_policy = 'value-density' AND sv.compile_time_ms > 0
              )
              SELECT
                 (SELECT COUNT(*) FROM live),
@@ -7595,34 +8389,121 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 (SELECT COALESCE(SUM(compile_time_ms), 0) FROM live WHERE demanded_at IS NOT NULL),
                 (SELECT COUNT(*) FROM live
                   WHERE shadow_would_evict = 1
-                    AND cache_key NOT IN (SELECT cache_key FROM shadowed))
-                  + (SELECT COUNT(*) FROM own),
+                    AND cache_key NOT IN (SELECT cache_key FROM shadowed)),
                 (SELECT COALESCE(SUM(size), 0) FROM live
                   WHERE shadow_would_evict = 1
-                    AND cache_key NOT IN (SELECT cache_key FROM shadowed))
-                  + (SELECT COALESCE(SUM(size), 0) FROM own),
+                    AND cache_key NOT IN (SELECT cache_key FROM shadowed)),
                 (SELECT COALESCE(SUM(compile_time_ms), 0) FROM live
                   WHERE shadow_would_evict = 1 AND demanded_at IS NOT NULL
-                    AND cache_key NOT IN (SELECT cache_key FROM shadowed))
-                  + (SELECT COALESCE(SUM(compile_time_ms), 0) FROM own WHERE demanded)",
+                    AND cache_key NOT IN (SELECT cache_key FROM shadowed))",
             [crate::eviction::SIZE_PRESSURE_POLICY],
             |row| {
                 let count = |i: usize| row.get::<_, i64>(i).map(|v| v.max(0) as u64);
-                Ok(ShadowCounterfactual {
-                    live: PolicyCost {
-                        evicted: count(0)?,
-                        bytes: count(1)?,
-                        demanded_compile_time_ms: count(2)?,
-                    },
-                    shadow: PolicyCost {
-                        evicted: count(3)?,
-                        bytes: count(4)?,
-                        demanded_compile_time_ms: count(5)?,
-                    },
-                })
+                Ok((
+                    count(0)?,
+                    count(1)?,
+                    count(2)?,
+                    count(3)?,
+                    count(4)?,
+                    count(5)?,
+                ))
             },
         )?;
-        Ok(row)
+        let (
+            live_evicted,
+            live_bytes,
+            live_demanded,
+            live_shadow_count,
+            live_shadow_bytes,
+            live_shadow_demanded,
+        ) = live_row;
+
+        // Shadow-only victims are stored on the auxiliary shard but their
+        // entries live on the key's shard, so resolve hit counts across all
+        // shards and tombstones from the auxiliary shard in Rust.
+        struct OwnRow {
+            key: String,
+            swept_at: String,
+            size: i64,
+            compile_time_ms: i64,
+            hit_count: i64,
+        }
+        let mut own_rows = Vec::new();
+        {
+            let mut stmt = self.db.prepare(
+                "SELECT cache_key, swept_at, size, compile_time_ms, hit_count
+                   FROM shadow_victims
+                  WHERE live_policy = ?1 AND shadow_policy = 'value-density'
+                    AND compile_time_ms > 0",
+            )?;
+            let rows = stmt.query_map([crate::eviction::SIZE_PRESSURE_POLICY], |row| {
+                Ok(OwnRow {
+                    key: row.get(0)?,
+                    swept_at: row.get(1)?,
+                    size: row.get(2)?,
+                    compile_time_ms: row.get(3)?,
+                    hit_count: row.get(4)?,
+                })
+            })?;
+            for row in rows {
+                own_rows.push(row?);
+            }
+        }
+        let mut own_count = 0u64;
+        let mut own_bytes = 0u64;
+        let mut own_demanded = 0u64;
+        if !own_rows.is_empty() {
+            let keys: Vec<String> = own_rows.iter().map(|row| row.key.clone()).collect();
+            let entry_shards = self.shard_conns();
+            let entry_stats = crate::eviction_evidence::entry_hit_stats(&entry_shards, &keys)?;
+            let mut tombstones: std::collections::HashMap<String, (i64, bool, String)> =
+                std::collections::HashMap::new();
+            for chunk in keys.chunks(500) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let mut stmt = self.db.prepare(&format!(
+                    "SELECT cache_key, hit_count, demanded_at IS NOT NULL, evicted_at
+                       FROM eviction_tombstones WHERE cache_key IN ({placeholders})"
+                ))?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (key, hit_count, demanded, evicted_at) = row?;
+                    tombstones.insert(key, (hit_count, demanded, evicted_at));
+                }
+            }
+            for row in own_rows {
+                own_count += 1;
+                own_bytes = own_bytes.saturating_add(row.size.max(0) as u64);
+                let entry_hits = entry_stats.get(&row.key).map_or(0, |(hits, _)| *hits);
+                let tombstone = tombstones
+                    .get(&row.key)
+                    .filter(|(_, _, evicted_at)| evicted_at.as_str() >= row.swept_at.as_str());
+                let demanded = entry_hits > row.hit_count
+                    || tombstone
+                        .is_some_and(|(hits, demanded, _)| *hits > row.hit_count || *demanded);
+                if demanded {
+                    own_demanded = own_demanded.saturating_add(row.compile_time_ms.max(0) as u64);
+                }
+            }
+        }
+        Ok(ShadowCounterfactual {
+            live: PolicyCost {
+                evicted: live_evicted,
+                bytes: live_bytes,
+                demanded_compile_time_ms: live_demanded,
+            },
+            shadow: PolicyCost {
+                evicted: live_shadow_count.saturating_add(own_count),
+                bytes: live_shadow_bytes.saturating_add(own_bytes),
+                demanded_compile_time_ms: live_shadow_demanded.saturating_add(own_demanded),
+            },
+        })
     }
 
     /// Fixed-horizon observations from the latest live tombstone and first
@@ -7632,7 +8513,13 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         as_of_unix_secs: i64,
         horizon_secs: u64,
     ) -> Result<crate::EvictionHorizonEvidence> {
-        crate::eviction_evidence::read(&self.db, as_of_unix_secs, horizon_secs)
+        let entry_shards = self.shard_conns();
+        crate::eviction_evidence::read_with_entry_shards(
+            &self.db,
+            &entry_shards,
+            as_of_unix_secs,
+            horizon_secs,
+        )
     }
 
     /// Note that a key was requested after being evicted — the observation the
@@ -7900,8 +8787,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// hash per reference, as `meta.files` would list them. Empty for an
     /// entry never mapped (a legacy entry not yet backfilled).
     fn mapped_blob_references(&self, cache_key: &str) -> Result<Vec<String>> {
+        let shard = self.locate_shard_index(cache_key);
         let mut stmt = self
-            .db
+            .shard_conn(shard)
             .prepare_cached("SELECT hash, refs FROM entry_blobs WHERE cache_key = ?1")?;
         let rows = stmt
             .query_map(params![cache_key], |row| {
@@ -7923,6 +8811,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     ) -> Result<RemovalAttempt> {
         let entry_dir = self.entry_dir(cache_key);
         let meta_path = entry_dir.join("meta.json");
+        let removal_shard = self.locate_shard_index(cache_key);
 
         // Load the blob hashes this entry references. If `meta.json` can't be
         // parsed (a crash can leave it zero-filled) or is settled missing, the
@@ -7985,7 +8874,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 // healthy removers. Both shapes mean the same thing — someone
                 // else is mid-operation — so both settle on the write lock
                 // rather than on a sleep.
-                let tx = self.db.unchecked_transaction()?;
+                let tx = self.shard_conn(removal_shard).unchecked_transaction()?;
                 tx.execute("UPDATE entries SET cache_key = cache_key WHERE 1 = 0", [])?;
                 let row_exists: i64 = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM entries WHERE cache_key = ?1)",
@@ -8100,7 +8989,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // writing to the index at that moment then made the sweep skip the
         // entry instead of waiting a few milliseconds for it.
         let tx = rusqlite::Transaction::new_unchecked(
-            &self.db,
+            self.shard_conn(removal_shard),
             rusqlite::TransactionBehavior::Immediate,
         )?;
         let locked_at = std::time::Instant::now();
@@ -8125,16 +9014,24 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // Which last references this entry holds needs the lock: the removal
         // is refused only when every one of them is retained outside.
         if !probed_blobs.is_empty() {
+            let global_refs = if self.shard_count() > 1 {
+                Some(self.global_blob_refcounts()?)
+            } else {
+                None
+            };
             let mut refs_and_size =
                 tx.prepare_cached("SELECT refcount, size FROM blobs WHERE hash = ?1")?;
             let mut only_retained = false;
             for (hash, refs, retained) in probed_blobs {
-                let Some((rc, size)) = refs_and_size
-                    .query_row([hash], |row| {
-                        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-                    })
-                    .optional()?
-                else {
+                let row = match &global_refs {
+                    Some(map) => map.get(hash).copied(),
+                    None => refs_and_size
+                        .query_row([hash], |row| {
+                            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                        })
+                        .optional()?,
+                };
+                let Some((rc, size)) = row else {
                     continue;
                 };
                 if holds_last_reference(rc, refs) {
@@ -8239,8 +9136,25 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // cleanup could delete a meta.json that a publisher materialized
         // (inside its own registration transaction) between our commit above
         // and this pass.
-        let cleanup_tx = self.db.unchecked_transaction()?;
-        cleanup_tx.execute("UPDATE entries SET cache_key = cache_key WHERE 1 = 0", [])?;
+        // Under sharding, take every shard's write lock in ascending shard
+        // order before touching shared files: a publisher on any other shard
+        // can rematerialize the same blob, and the per-blob re-adoption check
+        // below must observe all shards atomically. Ascending order matches
+        // the orphan sweep and refcount reconciliation, so the locks cannot
+        // deadlock.
+        let cleanup_txs: Vec<rusqlite::Transaction<'_>> = {
+            let mut txs = Vec::with_capacity(self.shard_count());
+            for conn in self.shard_conns() {
+                let shard_tx = rusqlite::Transaction::new_unchecked(
+                    conn,
+                    rusqlite::TransactionBehavior::Immediate,
+                )?;
+                shard_tx.execute("UPDATE entries SET cache_key = cache_key WHERE 1 = 0", [])?;
+                txs.push(shard_tx);
+            }
+            txs
+        };
+        let cleanup_tx = &cleanup_txs[removal_shard];
 
         if let Some(hook) = before_dir_cleanup {
             hook();
@@ -8308,11 +9222,17 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // physically freed — that, not the entry's logical size, is what
         // eviction budgets on (#608).
         for (hash, size) in unlink {
-            let readopted: i64 = cleanup_tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM blobs WHERE hash = ?1)",
-                params![hash],
-                |row| row.get(0),
-            )?;
+            let mut readopted: i64 = 0;
+            for shard_tx in &cleanup_txs {
+                readopted |= shard_tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM blobs WHERE hash = ?1)",
+                    params![hash],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                if readopted != 0 {
+                    break;
+                }
+            }
             if readopted == 0 {
                 let blob = self.blob_path(&hash);
                 let disk =
@@ -8325,7 +9245,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 reclaim.blobs_unlinked += 1;
             }
         }
-        cleanup_tx.commit()?;
+        for shard_tx in cleanup_txs {
+            shard_tx.commit()?;
+        }
         trash.empty();
 
         // The key's lock file outlives its entry, and only the full GC's
@@ -8350,7 +9272,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn insert_entry_row_for_test(&self, cache_key: &str) {
-        self.db
+        self.shard_conn(self.locate_shard_index(cache_key))
             .execute(
                 "INSERT OR REPLACE INTO entries (cache_key, crate_name, size, committed) \
                  VALUES (?1, 'test', 1, 1)",
@@ -8365,7 +9287,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn set_last_accessed_for_test(&self, cache_key: &str, sql_modifier: &str) {
-        self.db
+        self.shard_conn(self.locate_shard_index(cache_key))
             .execute(
                 "UPDATE entries SET last_accessed = datetime('now', ?2) WHERE cache_key = ?1",
                 params![cache_key, sql_modifier],
@@ -8420,12 +9342,16 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     pub fn clear(&self) -> Result<()> {
         self.refuse_write("clear the store")?;
         let drop_index_rows = || -> Result<()> {
-            let tx = self.db.unchecked_transaction()?;
-            tx.execute("DELETE FROM entries", [])?;
-            tx.execute("DELETE FROM entry_blobs", [])?;
-            tx.execute("DELETE FROM blobs", [])?;
-            tx.execute("DELETE FROM incremental_dirs", [])?;
-            tx.commit()?;
+            for shard in 0..self.shard_count() {
+                let tx = self.shard_conn(shard).unchecked_transaction()?;
+                tx.execute("DELETE FROM entries", [])?;
+                tx.execute("DELETE FROM entry_blobs", [])?;
+                tx.execute("DELETE FROM blobs", [])?;
+                if shard == 0 {
+                    tx.execute("DELETE FROM incremental_dirs", [])?;
+                }
+                tx.commit()?;
+            }
             Ok(())
         };
         drop_index_rows()?;
@@ -8441,7 +9367,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             }
         }
         drop_index_rows()?;
-        remove_quarantined_index_files(&quarantined_index_files(&self.config.index_db_path())?)
+        for db_path in self.config.index_db_paths() {
+            remove_quarantined_index_files(&quarantined_index_files(&db_path)?)?;
+        }
+        Ok(())
     }
 
     /// Recursively make all files in a directory writable so they can be deleted.
@@ -8469,25 +9398,37 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             _ => "crate_name ASC",
         };
 
-        let mut stmt = self.db.prepare(&format!(
+        let sql = format!(
             "SELECT cache_key, crate_name, crate_type, profile, size, created_at, last_accessed, hit_count, content_hash FROM entries WHERE committed = 1 ORDER BY {order_clause}"
-        ))?;
-
-        let entries = stmt
-            .query_map([], |row| {
-                Ok(EntryInfo {
-                    cache_key: row.get(0)?,
-                    crate_name: row.get(1)?,
-                    crate_type: row.get(2)?,
-                    profile: row.get(3)?,
-                    size: row.get::<_, i64>(4)? as u64,
-                    created_at: row.get(5)?,
-                    last_accessed: row.get(6)?,
-                    hit_count: row.get::<_, i64>(7)? as u64,
-                    content_hash: row.get(8)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        );
+        let mut entries = Vec::new();
+        for shard in 0..self.shard_count() {
+            let mut stmt = self.shard_conn(shard).prepare(&sql)?;
+            entries.extend(
+                stmt.query_map([], |row| {
+                    Ok(EntryInfo {
+                        cache_key: row.get(0)?,
+                        crate_name: row.get(1)?,
+                        crate_type: row.get(2)?,
+                        profile: row.get(3)?,
+                        size: row.get::<_, i64>(4)? as u64,
+                        created_at: row.get(5)?,
+                        last_accessed: row.get(6)?,
+                        hit_count: row.get::<_, i64>(7)? as u64,
+                        content_hash: row.get(8)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?,
+            );
+        }
+        if self.shard_count() > 1 {
+            match sort_by {
+                "size" => entries.sort_by_key(|a| std::cmp::Reverse(a.size)),
+                "hits" => entries.sort_by_key(|a| std::cmp::Reverse(a.hit_count)),
+                "age" => entries.sort_by(|a, b| a.created_at.cmp(&b.created_at)),
+                _ => entries.sort_by(|a, b| a.crate_name.cmp(&b.crate_name)),
+            }
+        }
 
         Ok(entries)
     }
@@ -8513,8 +9454,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         meta: &EntryMeta,
         after_preflight: impl FnOnce(),
     ) -> Result<bool> {
+        let migrate_shard = self.locate_shard_index(&meta.cache_key);
         let tx = rusqlite::Transaction::new_unchecked(
-            &self.db,
+            self.shard_conn(migrate_shard),
             rusqlite::TransactionBehavior::Immediate,
         )?;
         let committed: bool = tx.query_row(
@@ -8660,24 +9602,38 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
 
     /// Return content-dedup statistics: unique blobs, physical vs logical size.
     pub fn blob_stats(&self) -> Result<BlobStats> {
-        let total_blobs: i64 = self
-            .db
-            .query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get(0))?;
-        let total_blob_size: i64 =
-            self.db
-                .query_row("SELECT COALESCE(SUM(size), 0) FROM blobs", [], |row| {
-                    row.get(0)
+        let (total_blobs, total_blob_size) = if self.shard_count() <= 1 {
+            let total_blobs: i64 = self
+                .db
+                .query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get(0))?;
+            let total_blob_size: i64 =
+                self.db
+                    .query_row("SELECT COALESCE(SUM(size), 0) FROM blobs", [], |row| {
+                        row.get(0)
+                    })?;
+            (total_blobs as usize, total_blob_size as u64)
+        } else {
+            let mut blobs = std::collections::HashMap::new();
+            for shard in 0..self.shard_count() {
+                let mut stmt = self
+                    .shard_conn(shard)
+                    .prepare("SELECT hash, size FROM blobs")?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
                 })?;
-        let total_logical_size: i64 =
-            self.db
-                .query_row("SELECT COALESCE(SUM(size), 0) FROM entries", [], |row| {
-                    row.get(0)
-                })?;
+                for row in rows {
+                    let (hash, size) = row?;
+                    blobs.entry(hash).or_insert(size.max(0) as u64);
+                }
+            }
+            (blobs.len(), blobs.values().sum())
+        };
+        let total_logical_size: u64 = self.total_size()?;
         Ok(BlobStats {
-            total_blobs: total_blobs as usize,
-            total_blob_size: total_blob_size as u64,
-            total_logical_size: total_logical_size as u64,
-            savings: (total_logical_size as u64).saturating_sub(total_blob_size as u64),
+            total_blobs,
+            total_blob_size,
+            total_logical_size,
+            savings: total_logical_size.saturating_sub(total_blob_size),
         })
     }
 }

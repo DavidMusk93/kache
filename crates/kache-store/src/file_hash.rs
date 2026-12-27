@@ -199,6 +199,13 @@ const FILE_HASH_LOOKUP_CHUNK: usize = 256;
 
 pub enum FileHashCache<'db> {
     Borrowed(&'db Connection),
+    /// A primary index connection plus the additional index shards opened for
+    /// a sharded store. Memo tables stay on the primary connection, while
+    /// entry-presence questions consult every shard.
+    BorrowedSharded {
+        primary: &'db Connection,
+        shards: &'db [Connection],
+    },
     #[cfg(any(test, feature = "test-support"))]
     Owned(Connection),
 }
@@ -247,6 +254,7 @@ impl<'db> FileHashCache<'db> {
     pub fn db(&self) -> &Connection {
         match self {
             Self::Borrowed(db) => db,
+            Self::BorrowedSharded { primary, .. } => primary,
             #[cfg(any(test, feature = "test-support"))]
             Self::Owned(db) => db,
         }
@@ -394,19 +402,38 @@ impl<'db> FileHashCache<'db> {
     /// the unit) counts for every unit of its crate name. An empty `unit`
     /// asks about the crate name alone.
     pub fn has_entry_for_unit(&self, crate_name: &str, unit: &str) -> rusqlite::Result<bool> {
-        if unit.is_empty() {
-            return self.db().query_row(
-                "SELECT EXISTS(SELECT 1 FROM entries WHERE crate_name = ?1)",
-                params![crate_name],
-                |row| row.get(0),
-            );
+        let exists = |db: &Connection| -> rusqlite::Result<bool> {
+            if unit.is_empty() {
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM entries WHERE crate_name = ?1)",
+                    params![crate_name],
+                    |row| row.get(0),
+                )
+            } else {
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM entries
+                                   WHERE crate_name = ?1 AND unit_id IN (?2, ''))",
+                    params![crate_name, unit],
+                    |row| row.get(0),
+                )
+            }
+        };
+        match self {
+            Self::Borrowed(db) => exists(db),
+            Self::BorrowedSharded { primary, shards } => {
+                if exists(primary)? {
+                    return Ok(true);
+                }
+                for shard in shards.iter() {
+                    if exists(shard)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Owned(db) => exists(db),
         }
-        self.db().query_row(
-            "SELECT EXISTS(SELECT 1 FROM entries
-                           WHERE crate_name = ?1 AND unit_id IN (?2, ''))",
-            params![crate_name, unit],
-            |row| row.get(0),
-        )
     }
 
     /// Return the stored schema and payload for `identity`, or `None` when absent.

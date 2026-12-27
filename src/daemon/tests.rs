@@ -1959,6 +1959,7 @@ pub(super) fn test_config(dir: &Path) -> Config {
         index_mode: Default::default(),
         max_entries: 0,
         max_entry_bytes: 0,
+        index_shards: 1,
         index_busy_timeout_ms: 5000,
         index_lock_attempts: 3,
         index_lock_backoff_ms: 20,

@@ -56,6 +56,7 @@ pub(super) struct Candidate {
     content_hash: Option<String>,
     retry_at: i64,
     failures: i64,
+    shard: usize,
 }
 
 pub(super) struct Outcome {
@@ -85,18 +86,34 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     }
 
     pub(super) fn compile_time_candidates(&self, limit: i64, now: i64) -> Result<Vec<Candidate>> {
-        let mut stmt = self.db.prepare(SELECT_DUE)?;
-        Ok(stmt
-            .query_map(params![now, limit], |row| {
-                Ok(Candidate {
-                    rowid: row.get(0)?,
-                    key: row.get(1)?,
-                    content_hash: row.get(2)?,
-                    retry_at: row.get(3)?,
-                    failures: row.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?)
+        let limit = limit.max(0);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        // Take the earliest `limit` due rows from every shard, then merge by
+        // retry time. Limiting only the accumulated total would stop at shard 0
+        // whenever it alone had `limit` candidates and starve later shards.
+        let mut candidates = Vec::new();
+        for shard in 0..self.shard_count() {
+            let mut stmt = self.shard_conn(shard).prepare(SELECT_DUE)?;
+            let rows = stmt
+                .query_map(params![now, limit], |row| {
+                    Ok(Candidate {
+                        rowid: row.get(0)?,
+                        key: row.get(1)?,
+                        content_hash: row.get(2)?,
+                        retry_at: row.get(3)?,
+                        failures: row.get(4)?,
+                        shard,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            candidates.extend(rows);
+        }
+        candidates
+            .sort_by(|a, b| (a.retry_at, &a.key, a.shard).cmp(&(b.retry_at, &b.key, b.shard)));
+        candidates.truncate(limit as usize);
+        Ok(candidates)
     }
 
     pub(super) fn compile_time_outcome(&self, candidate: Candidate) -> Outcome {
@@ -121,55 +138,64 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         outcomes: &[Outcome],
         now: i64,
     ) -> Result<usize> {
-        let tx = self.db.unchecked_transaction()?;
         let mut recovered = 0;
-        {
-            let mut success = tx.prepare(
-                "UPDATE entries SET compile_time_ms = ?1, compile_time_backfilled = 1,
+        for shard in 0..self.shard_count() {
+            let shard_outcomes: Vec<&Outcome> = outcomes
+                .iter()
+                .filter(|outcome| outcome.candidate.shard == shard)
+                .collect();
+            if shard_outcomes.is_empty() {
+                continue;
+            }
+            let tx = self.shard_conn(shard).unchecked_transaction()?;
+            {
+                let mut success = tx.prepare(
+                    "UPDATE entries SET compile_time_ms = ?1, compile_time_backfilled = 1,
                      compile_time_retry_at = 0, compile_time_retry_count = 0
                  WHERE rowid = ?2 AND cache_key = ?3 AND committed = 1
                    AND compile_time_ms = 0 AND compile_time_backfilled = 0
                    AND compile_time_retry_at = ?4 AND compile_time_retry_count = ?5
                    AND content_hash IS ?6",
-            )?;
-            let mut deferred = tx.prepare(
-                "UPDATE entries SET compile_time_retry_at = ?1, compile_time_retry_count = ?2
-                 WHERE rowid = ?3 AND cache_key = ?4 AND committed = 1
-                   AND compile_time_ms = 0 AND compile_time_backfilled = 0
-                   AND compile_time_retry_at = ?5 AND compile_time_retry_count = ?6
-                   AND content_hash IS ?7",
-            )?;
-            for outcome in outcomes {
-                let candidate = &outcome.candidate;
-                if let Some(cost) = outcome.cost {
-                    let changed = success.execute(params![
-                        cost,
-                        candidate.rowid,
-                        candidate.key,
-                        candidate.retry_at,
-                        candidate.failures,
-                        candidate.content_hash,
-                    ])?;
-                    // Keep the public count of recovered positive costs. A
-                    // processed zero still means unknown to eviction ranking.
-                    if cost > 0 {
-                        recovered += changed;
+                )?;
+                let mut deferred = tx.prepare(
+                    "UPDATE entries SET compile_time_retry_at = ?1, compile_time_retry_count = ?2
+                     WHERE rowid = ?3 AND cache_key = ?4 AND committed = 1
+                       AND compile_time_ms = 0 AND compile_time_backfilled = 0
+                       AND compile_time_retry_at = ?5 AND compile_time_retry_count = ?6
+                       AND content_hash IS ?7",
+                )?;
+                for outcome in shard_outcomes {
+                    let candidate = &outcome.candidate;
+                    if let Some(cost) = outcome.cost {
+                        let changed = success.execute(params![
+                            cost,
+                            candidate.rowid,
+                            candidate.key,
+                            candidate.retry_at,
+                            candidate.failures,
+                            candidate.content_hash,
+                        ])?;
+                        // Keep the public count of recovered positive costs. A
+                        // processed zero still means unknown to eviction ranking.
+                        if cost > 0 {
+                            recovered += changed;
+                        }
+                    } else {
+                        let (retry_at, failures) = retry_after(now, candidate.failures);
+                        deferred.execute(params![
+                            retry_at,
+                            failures,
+                            candidate.rowid,
+                            candidate.key,
+                            candidate.retry_at,
+                            candidate.failures,
+                            candidate.content_hash,
+                        ])?;
                     }
-                } else {
-                    let (retry_at, failures) = retry_after(now, candidate.failures);
-                    deferred.execute(params![
-                        retry_at,
-                        failures,
-                        candidate.rowid,
-                        candidate.key,
-                        candidate.retry_at,
-                        candidate.failures,
-                        candidate.content_hash,
-                    ])?;
                 }
             }
+            tx.commit()?;
         }
-        tx.commit()?;
         Ok(recovered)
     }
 

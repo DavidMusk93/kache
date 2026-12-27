@@ -368,7 +368,6 @@ const MACHINE_INDEX_TABLES: [&str; 7] = [
 /// than waited for. Read-only also means closing the connection can never
 /// checkpoint the WAL into `index.db`.
 pub(crate) fn machine_snapshot(config: &Config) -> crate::otel::MachineSnapshot {
-    let db_path = config.index_db_path();
     let index_bytes = index_file_bytes(config);
     let mut snap = crate::otel::MachineSnapshot {
         index_bytes,
@@ -379,23 +378,97 @@ pub(crate) fn machine_snapshot(config: &Config) -> crate::otel::MachineSnapshot 
     if index_bytes.is_none() {
         return snap;
     }
-    let Ok(db) = crate::store::open_index_db_readonly(&db_path) else {
+    let db_paths = config.index_db_paths();
+    let sharded = db_paths.len() > 1;
+    let mut physical_bytes = 0u64;
+    let mut physical_ok = true;
+    let mut free_bytes = 0u64;
+    let mut free_ok = true;
+    let mut drift = crate::store::BlobRefcountDrift::default();
+    let mut drift_ok = true;
+    let mut rowid_high_water: Vec<Option<u64>> = vec![None; MACHINE_INDEX_TABLES.len()];
+    let mut unique_blobs: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let mut opened_any = false;
+    let mut all_opened = true;
+    for db_path in &db_paths {
+        let Ok(db) = crate::store::open_index_db_readonly(db_path) else {
+            all_opened = false;
+            continue;
+        };
+        opened_any = true;
+        if sharded {
+            let mut stmt = match db.prepare("SELECT hash, size FROM blobs") {
+                Ok(stmt) => stmt,
+                Err(_) => {
+                    physical_ok = false;
+                    continue;
+                }
+            };
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            });
+            match rows {
+                Ok(rows) => {
+                    for row in rows {
+                        match row {
+                            Ok((hash, size)) => {
+                                unique_blobs.insert(hash, size.max(0));
+                            }
+                            Err(_) => physical_ok = false,
+                        }
+                    }
+                }
+                Err(_) => physical_ok = false,
+            }
+        } else {
+            match db.query_row("SELECT COALESCE(SUM(size), 0) FROM blobs", [], |row| {
+                row.get::<_, i64>(0)
+            }) {
+                Ok(bytes) => physical_bytes = bytes.max(0) as u64,
+                Err(_) => physical_ok = false,
+            }
+        }
+        match index_free_bytes(&db) {
+            Some(bytes) => free_bytes = free_bytes.saturating_add(bytes),
+            None => free_ok = false,
+        }
+        match crate::store::blob_refcount_drift(&db) {
+            Ok(part) => {
+                drift.unowned += part.unowned;
+                drift.unowned_bytes += part.unowned_bytes;
+                drift.too_high += part.too_high;
+                drift.too_high_bytes += part.too_high_bytes;
+                drift.too_low += part.too_low;
+                drift.too_low_bytes += part.too_low_bytes;
+                drift.unindexed += part.unindexed;
+            }
+            Err(_) => drift_ok = false,
+        }
+        for (index, table) in MACHINE_INDEX_TABLES.iter().enumerate() {
+            let top: rusqlite::Result<Option<i64>> =
+                db.query_row(&rowid_high_water_sql(table), [], |row| row.get(0));
+            if let Ok(top) = top {
+                let value = top.unwrap_or(0).max(0) as u64;
+                rowid_high_water[index] =
+                    Some(rowid_high_water[index].map_or(value, |current| current.max(value)));
+            }
+        }
+    }
+    if !opened_any || !all_opened {
         return snap;
-    };
-    snap.store_physical_bytes = db
-        .query_row("SELECT COALESCE(SUM(size), 0) FROM blobs", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .ok()
-        .map(|bytes| bytes.max(0) as u64);
-    snap.index_free_bytes = index_free_bytes(&db);
-    snap.blob_drift = crate::store::blob_refcount_drift(&db).ok();
-    for table in MACHINE_INDEX_TABLES {
-        let top: rusqlite::Result<Option<i64>> =
-            db.query_row(&rowid_high_water_sql(table), [], |row| row.get(0));
-        if let Ok(top) = top {
-            snap.rowid_high_water
-                .push((table, top.unwrap_or(0).max(0) as u64));
+    }
+    if sharded && physical_ok {
+        physical_bytes = unique_blobs
+            .values()
+            .map(|size| (*size).max(0) as u64)
+            .sum();
+    }
+    snap.store_physical_bytes = physical_ok.then_some(physical_bytes);
+    snap.index_free_bytes = free_ok.then_some(free_bytes);
+    snap.blob_drift = drift_ok.then_some(drift);
+    for (table, top) in MACHINE_INDEX_TABLES.into_iter().zip(rowid_high_water) {
+        if let Some(top) = top {
+            snap.rowid_high_water.push((table, top));
         }
     }
     snap
@@ -423,25 +496,38 @@ fn rowid_high_water_sql(table: &str) -> String {
     format!("SELECT MAX(rowid) FROM {table}")
 }
 
-/// `index.db` plus its `-wal`, or `None` when there is no index yet.
+/// Every index shard file plus its `-wal`, or `None` when the primary index
+/// does not exist yet.
 fn index_file_bytes(config: &Config) -> Option<u64> {
-    let db_path = config.index_db_path();
-    let mut wal = db_path.clone().into_os_string();
-    wal.push("-wal");
-    std::fs::metadata(&db_path)
-        .ok()
-        .map(|db| db.len() + std::fs::metadata(&wal).map(|w| w.len()).unwrap_or(0))
+    let paths = config.index_db_paths();
+    let primary = paths.first()?;
+    std::fs::metadata(primary).ok()?;
+    let mut total = 0u64;
+    for db_path in paths {
+        let mut wal = db_path.clone().into_os_string();
+        wal.push("-wal");
+        if let Ok(db) = std::fs::metadata(&db_path) {
+            total = total
+                .saturating_add(db.len() + std::fs::metadata(&wal).map(|w| w.len()).unwrap_or(0));
+        }
+    }
+    Some(total)
 }
 
-/// The index's `-wal` file alone: 0 when it is absent, `None` when there is
-/// no index. A WAL that stays large means checkpoints are not keeping up
-/// with the writes.
+/// The index shards' `-wal` files alone: 0 when absent, `None` when the
+/// primary index does not exist. A WAL that stays large means checkpoints are
+/// not keeping up with the writes.
 fn index_wal_bytes(config: &Config) -> Option<u64> {
-    let db_path = config.index_db_path();
-    std::fs::metadata(&db_path).ok()?;
-    let mut wal = db_path.into_os_string();
-    wal.push("-wal");
-    Some(std::fs::metadata(&wal).map(|w| w.len()).unwrap_or(0))
+    let paths = config.index_db_paths();
+    let primary = paths.first()?;
+    std::fs::metadata(primary).ok()?;
+    let mut total = 0u64;
+    for db_path in paths {
+        let mut wal = db_path.clone().into_os_string();
+        wal.push("-wal");
+        total = total.saturating_add(std::fs::metadata(&wal).map(|w| w.len()).unwrap_or(0));
+    }
+    Some(total)
 }
 
 /// The machine-level session log. In the cache dir, which every job on the
@@ -5336,7 +5422,10 @@ fn cache_quarantine_notice(config: &Config, what: &CacheClean) -> Result<Option<
     if !matches!(what, CacheClean::All) {
         return Ok(None);
     }
-    let files = crate::store::quarantined_index_files(&config.index_db_path())?;
+    let mut files = Vec::new();
+    for db_path in config.index_db_paths() {
+        files.extend(crate::store::quarantined_index_files(&db_path)?);
+    }
     if files.is_empty() {
         return Ok(None);
     }
@@ -8142,7 +8231,14 @@ fn doctor_link_layout(config: &Config, build_dir: &std::path::Path) -> Check {
 }
 
 fn doctor_index_quarantines(config: &Config) -> Check {
-    match crate::store::quarantined_index_files(&config.index_db_path()) {
+    let quarantined = config.index_db_paths().into_iter().try_fold(
+        Vec::new(),
+        |mut files, db_path| -> Result<Vec<_>> {
+            files.extend(crate::store::quarantined_index_files(&db_path)?);
+            Ok(files)
+        },
+    );
+    match quarantined {
         Ok(files) if files.is_empty() => Check {
             label: "Store quarantine",
             pass: true,
@@ -10767,7 +10863,7 @@ fn verify_store(config: &Config, checksums: bool, repair: bool) -> Result<Verify
             Ok(removed) => println!("Repairing: removed {removed} old file hashes"),
             Err(error) => eprintln!("warning: could not prune file hashes: {error}"),
         }
-        match memos.compact_sparse_index() {
+        match store.compact_sparse_index() {
             Ok(Some((before, after))) => println!(
                 "Repairing: compacted index file from {} to {}",
                 ByteSize(before),

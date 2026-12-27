@@ -7801,7 +7801,9 @@ async fn server_main(
     // for them (`index_residency`): a hit reads them before anything else,
     // and an evicted page waits for a busy disk.
     #[cfg(target_os = "linux")]
-    crate::index_residency::spawn(&daemon.config.index_db_path());
+    for db_path in daemon.config.index_db_paths() {
+        crate::index_residency::spawn(&db_path);
+    }
 
     let durability_daemon = daemon.clone();
     tokio::spawn(async move {

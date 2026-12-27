@@ -2247,6 +2247,7 @@ mod tests {
                 index_mode: None,
                 max_entries: None,
                 max_entry_bytes: None,
+                index_shards: None,
                 index_busy_timeout_ms: None,
                 index_lock_attempts: None,
                 index_lock_backoff_ms: None,

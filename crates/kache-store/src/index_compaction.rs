@@ -144,6 +144,28 @@ fn attempt(db: &Connection) -> anyhow::Result<Attempt> {
     Ok(Attempt::Done(IndexCompaction::Compacted { before, after }))
 }
 
+/// VACUUM one index connection when its freelist is large.
+pub(crate) fn compact_index_on(db: &Connection) -> anyhow::Result<IndexCompaction> {
+    Ok(match attempt(db)? {
+        Attempt::Done(outcome) => outcome,
+        Attempt::BusyBeforeVacuum | Attempt::BusyAfterVacuum => IndexCompaction::Busy,
+    })
+}
+
+/// `compact_index_on` for explicit repair: anything short of a compaction
+/// that was needed is an error the user can read.
+pub(crate) fn compact_sparse_index_on(db: &Connection) -> anyhow::Result<Option<(u64, u64)>> {
+    match attempt(db)? {
+        Attempt::Done(IndexCompaction::NotNeeded) => Ok(None),
+        Attempt::Done(IndexCompaction::Compacted { before, after }) => Ok(Some((before, after))),
+        Attempt::Done(IndexCompaction::InsufficientSpace { .. }) => anyhow::bail!(NO_SPACE),
+        Attempt::Done(IndexCompaction::Busy) | Attempt::BusyBeforeVacuum => {
+            anyhow::bail!(BUSY_BEFORE_VACUUM)
+        }
+        Attempt::BusyAfterVacuum => anyhow::bail!(BUSY_AFTER_VACUUM),
+    }
+}
+
 impl FileHashCache<'_> {
     pub fn index_page_stats(&self) -> rusqlite::Result<IndexPageStats> {
         index_page_stats(self.db())
@@ -153,26 +175,13 @@ impl FileHashCache<'_> {
     /// while it runs but writes wait, so callers pick a quiet moment; a
     /// contended index reports `Busy` instead of failing.
     pub fn compact_index(&self) -> anyhow::Result<IndexCompaction> {
-        Ok(match attempt(self.db())? {
-            Attempt::Done(outcome) => outcome,
-            Attempt::BusyBeforeVacuum | Attempt::BusyAfterVacuum => IndexCompaction::Busy,
-        })
+        compact_index_on(self.db())
     }
 
     /// `compact_index` for explicit repair: anything short of a compaction
     /// that was needed is an error the user can read.
     pub fn compact_sparse_index(&self) -> anyhow::Result<Option<(u64, u64)>> {
-        match attempt(self.db())? {
-            Attempt::Done(IndexCompaction::NotNeeded) => Ok(None),
-            Attempt::Done(IndexCompaction::Compacted { before, after }) => {
-                Ok(Some((before, after)))
-            }
-            Attempt::Done(IndexCompaction::InsufficientSpace { .. }) => anyhow::bail!(NO_SPACE),
-            Attempt::Done(IndexCompaction::Busy) | Attempt::BusyBeforeVacuum => {
-                anyhow::bail!(BUSY_BEFORE_VACUUM)
-            }
-            Attempt::BusyAfterVacuum => anyhow::bail!(BUSY_AFTER_VACUUM),
-        }
+        compact_sparse_index_on(self.db())
     }
 }
 

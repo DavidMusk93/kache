@@ -4,7 +4,7 @@ pub mod unix_ipc;
 use crate::invocation::InvocationEnv;
 use anyhow::{Context, Result};
 use bytesize::ByteSize;
-use kache_core::store_config::IndexMode;
+use kache_core::store_config::{IndexMode, MAX_INDEX_SHARDS};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -615,6 +615,11 @@ pub struct Config {
     /// Base delay between write-lock retries in milliseconds (default 20).
     /// Set via `KACHE_INDEX_LOCK_BACKOFF_MS` or `[cache] index_lock_backoff_ms`.
     pub index_lock_backoff_ms: u64,
+    /// Number of local index shards (default 1, clamped to `1..=64`). Extra
+    /// shards split entries by cache-key hash into independent SQLite files so
+    /// writers on different shards do not queue behind one `BEGIN IMMEDIATE`.
+    /// Set via `KACHE_INDEX_SHARDS` or `[cache] index_shards`.
+    pub index_shards: usize,
     /// Hand a finished cc compile's store put to the daemon so the wrapper
     /// returns as soon as the object is written (see `daemon_publish`). On
     /// by default; `KACHE_DAEMON_PUBLISH=0` or `[cache] daemon_publish =
@@ -1165,6 +1170,8 @@ pub struct CacheFileConfig {
     pub index_lock_attempts: Option<u32>,
     /// Retry backoff base. See [`Config::index_lock_backoff_ms`].
     pub index_lock_backoff_ms: Option<u64>,
+    /// Local index shard count. See [`Config::index_shards`].
+    pub index_shards: Option<usize>,
     /// Daemon hand-off toggle. See [`Config::daemon_publish`].
     pub daemon_publish: Option<bool>,
     /// Background MSVC runtime hashing. See [`Config::native_runtime_warmup`].
@@ -1823,6 +1830,7 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
     ("KACHE_INDEX_BUSY_TIMEOUT_MS", "cache.index_busy_timeout_ms"),
     ("KACHE_INDEX_LOCK_ATTEMPTS", "cache.index_lock_attempts"),
     ("KACHE_INDEX_LOCK_BACKOFF_MS", "cache.index_lock_backoff_ms"),
+    ("KACHE_INDEX_SHARDS", "cache.index_shards"),
     ("KACHE_DAEMON_PUBLISH", "cache.daemon_publish"),
     ("KACHE_NATIVE_RUNTIME_WARMUP", "cache.native_runtime_warmup"),
     (
@@ -2802,6 +2810,18 @@ impl Config {
                         .and_then(|c| c.index_lock_backoff_ms)
                 })
                 .unwrap_or(20);
+        let index_shards = env_or_ignored_for(invocation, "KACHE_INDEX_SHARDS", ignore_env)
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .or_else(|| {
+                file_config
+                    .as_ref()
+                    .ok()
+                    .and_then(|c| c.cache.as_ref())
+                    .and_then(|c| c.index_shards)
+            })
+            .unwrap_or(1)
+            .clamp(1, MAX_INDEX_SHARDS);
         let daemon_publish = Self::daemon_publish_enabled_for(invocation, &file_config);
         let native_runtime_warmup =
             Self::native_runtime_warmup_enabled_for(invocation, &file_config);
@@ -3011,6 +3031,7 @@ impl Config {
             index_busy_timeout_ms,
             index_lock_attempts,
             index_lock_backoff_ms,
+            index_shards,
             daemon_publish,
             native_runtime_warmup,
             trust_daemon_execution,
@@ -4762,6 +4783,22 @@ impl Config {
 
     pub fn index_db_path(&self) -> PathBuf {
         self.cache_dir.join("index.db")
+    }
+
+    /// Path of one index shard; shard 0 is `index.db`.
+    pub fn index_db_path_for_shard(&self, shard: usize) -> PathBuf {
+        if shard == 0 {
+            self.index_db_path()
+        } else {
+            self.cache_dir.join(format!("index.db.shard-{shard}"))
+        }
+    }
+
+    /// Paths of every configured index shard.
+    pub fn index_db_paths(&self) -> Vec<PathBuf> {
+        (0..self.index_shards.clamp(1, MAX_INDEX_SHARDS))
+            .map(|shard| self.index_db_path_for_shard(shard))
+            .collect()
     }
 
     pub fn event_log_path(&self) -> PathBuf {
@@ -6742,6 +6779,7 @@ impl From<&Config> for kache_core::store_config::Config {
             index_busy_timeout_ms: config.index_busy_timeout_ms,
             index_lock_attempts: config.index_lock_attempts,
             index_lock_backoff_ms: config.index_lock_backoff_ms,
+            index_shards: config.index_shards,
             max_entries: config.max_entries,
             max_entry_bytes: config.max_entry_bytes,
         }
