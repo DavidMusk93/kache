@@ -165,7 +165,7 @@ local_max_size = "200GiB"
 | `KACHE_INDEX_BUSY_TIMEOUT_MS` | `cache.index_busy_timeout_ms` | `5000` | SQLite `busy_timeout` for each writer lock attempt, in milliseconds. |
 | `KACHE_INDEX_LOCK_ATTEMPTS` | `cache.index_lock_attempts` | `3` | Attempts at `BEGIN IMMEDIATE` while the writer lock stays busy. `1` disables retries beyond the busy timeout. |
 | `KACHE_INDEX_LOCK_BACKOFF_MS` | `cache.index_lock_backoff_ms` | `20` | Base delay between writer lock retries, in milliseconds. Doubles per retry with jitter, capped at one second. |
-| `KACHE_INDEX_SHARDS` | `cache.index_shards` | `1` | Local SQLite index shards, from `1` to `64`. Values above `1` split entries and blobs by cache-key hash across independent writer locks. See [Store concurrency and limits](#store-concurrency-and-limits). |
+| `KACHE_INDEX_SHARDS` | `cache.index_shards` | `8` | Local SQLite index shards, from `1` to `64`. Values above `1` split entries and blobs by cache-key hash across independent writer locks. See [Store concurrency and limits](#store-concurrency-and-limits). |
 | `KACHE_AUTO_CLEAN_ORPHANED_TARGETS` | `cache.auto_clean_orphaned_targets` | `true` | Let the daemon remove target directories whose workspace was deleted. See [Target directory cleanup](#target-directory-cleanup). |
 | `KACHE_AUTO_SHARE_TARGET_FILES` | `cache.auto_share_target_files` | `true` | Let the daemon replace target files that are full copies of stored blobs with clones of those blobs. See [Target directory cleanup](#target-directory-cleanup). |
 | `KACHE_AUTO_CLEAN_IDLE_TARGETS_DAYS` | `cache.auto_clean_idle_targets_days` | `0` | Let the daemon also remove target directories no build has used for this many days; `0` disables it |
@@ -428,7 +428,7 @@ process that opens a store and restart the daemon after changing it. Opening
 a store with fewer shards than existing `index.db.shard-<n>` files is refused
 rather than hiding those rows, because an orphan sweep could otherwise delete
 blobs they still reference. Clear the store or keep at least the previous
-count. The default is `1`.
+count. The default is `8`; use `1` to keep the historical single `index.db`.
 
 `KACHE_MAX_ENTRIES` and `KACHE_MAX_ENTRY_BYTES` bound local store growth. A
 refused put is not an error: the compile still succeeds, the entry is not

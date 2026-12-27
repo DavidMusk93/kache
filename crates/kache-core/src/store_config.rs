@@ -125,9 +125,14 @@ pub struct Config {
     pub max_entry_bytes: u64,
     /// Number of local SQLite index shards, `1..=MAX_INDEX_SHARDS`. One keeps
     /// the single `index.db`; more split entries and blobs by cache-key hash
-    /// across independent writer locks. Default 1.
+    /// across independent writer locks. Default 8.
     pub index_shards: usize,
 }
+
+/// Default [`Config::index_shards`]. Measured best overall in concurrent put
+/// benchmarks: 4-8 shards remove the single-writer bottleneck without the
+/// open-file and checkpoint overhead that makes 32 shards regress.
+pub const DEFAULT_INDEX_SHARDS: usize = 8;
 
 /// Upper bound for [`Config::index_shards`]. Each shard is a separate SQLite
 /// connection and WAL, so more than this only multiplies open files and

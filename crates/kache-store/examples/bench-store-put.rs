@@ -1,7 +1,7 @@
 //! Concurrent put benchmark for the local store index.
 //! Usage: bench-store-put DIR THREADS PUTS SIZE_BYTES [deferred:0|1] [shards:1]
 
-use kache_store::config::{Config, IndexMode};
+use kache_store::config::{Config, DEFAULT_INDEX_SHARDS, IndexMode};
 use kache_store::{ArtifactPolicy, ArtifactStore};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,7 +34,11 @@ fn main() -> anyhow::Result<()> {
     let puts: usize = args[3].parse()?;
     let size: usize = args[4].parse()?;
     let deferred: bool = args.get(5).map(|v| v == "1").unwrap_or(false);
-    let shards: usize = args.get(6).map(|v| v.parse()).transpose()?.unwrap_or(1);
+    let shards: usize = args
+        .get(6)
+        .map(|v| v.parse())
+        .transpose()?
+        .unwrap_or(DEFAULT_INDEX_SHARDS);
     std::fs::create_dir_all(&dir)?;
     let config = Config {
         cache_dir: dir.clone(),

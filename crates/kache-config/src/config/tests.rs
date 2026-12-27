@@ -932,6 +932,43 @@ fn index_mode_defaults_to_auto_and_obeys_invocation_precedence() {
 }
 
 #[test]
+fn index_shards_defaults_to_eight_and_obeys_env_and_file_precedence() {
+    let _lock = config_path_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let _config = set_kache_config_for_test(&config_path);
+    let _missing = NamedEnvGuard::remove("KACHE_INDEX_SHARDS");
+
+    assert_eq!(DEFAULT_INDEX_SHARDS, 8);
+    assert_eq!(Config::load().unwrap().index_shards, 8);
+
+    std::fs::write(&config_path, "[cache]\nindex_shards = 2\n").unwrap();
+    assert_eq!(Config::load().unwrap().index_shards, 2);
+
+    let _override = NamedEnvGuard::set("KACHE_INDEX_SHARDS", "4");
+    assert_eq!(Config::load().unwrap().index_shards, 4);
+    drop(_override);
+
+    std::fs::write(&config_path, "[cache]\nindex_shards = 0\n").unwrap();
+    assert_eq!(Config::load().unwrap().index_shards, 1);
+
+    std::fs::write(&config_path, "[cache]\nindex_shards = 999\n").unwrap();
+    assert_eq!(Config::load().unwrap().index_shards, MAX_INDEX_SHARDS);
+
+    let invocation = InvocationEnv::from_parts(
+        vec![("KACHE_HOST_CONFIG", ""), ("KACHE_CONFIG", "")],
+        Some(dir.path().to_owned()),
+        Some(dir.path().to_owned()),
+        dir.path().to_owned(),
+    );
+    let default_config = Config::load_resolved_for(&invocation, Ok(FileConfig::default())).unwrap();
+    assert_eq!(
+        kache_core::store_config::Config::from(&default_config).index_shards,
+        8
+    );
+}
+
+#[test]
 fn store_config_carries_the_index_mode() {
     let dir = tempfile::tempdir().unwrap();
     for (value, expected) in [

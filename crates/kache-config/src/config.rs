@@ -4,7 +4,7 @@ pub mod unix_ipc;
 use crate::invocation::InvocationEnv;
 use anyhow::{Context, Result};
 use bytesize::ByteSize;
-use kache_core::store_config::{IndexMode, MAX_INDEX_SHARDS};
+use kache_core::store_config::{DEFAULT_INDEX_SHARDS, IndexMode, MAX_INDEX_SHARDS};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -615,7 +615,7 @@ pub struct Config {
     /// Base delay between write-lock retries in milliseconds (default 20).
     /// Set via `KACHE_INDEX_LOCK_BACKOFF_MS` or `[cache] index_lock_backoff_ms`.
     pub index_lock_backoff_ms: u64,
-    /// Number of local index shards (default 1, clamped to `1..=64`). Extra
+    /// Number of local index shards (default 8, clamped to `1..=64`). Extra
     /// shards split entries by cache-key hash into independent SQLite files so
     /// writers on different shards do not queue behind one `BEGIN IMMEDIATE`.
     /// Set via `KACHE_INDEX_SHARDS` or `[cache] index_shards`.
@@ -2821,7 +2821,7 @@ impl Config {
                     .and_then(|c| c.cache.as_ref())
                     .and_then(|c| c.index_shards)
             })
-            .unwrap_or(1)
+            .unwrap_or(DEFAULT_INDEX_SHARDS)
             .clamp(1, MAX_INDEX_SHARDS);
         let daemon_publish = Self::daemon_publish_enabled_for(invocation, &file_config);
         let native_runtime_warmup =
