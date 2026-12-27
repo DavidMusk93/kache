@@ -35,6 +35,9 @@ fn put_entry(
     compile_time_ms: u64,
 ) -> PathBuf {
     let source = dir.join(format!("{key}.out"));
+    // A snapshot publish may make the source inode read-only through its blob
+    // hardlink; unlink the old path so a republish writes a fresh inode.
+    let _ = fs::remove_file(&source);
     fs::write(&source, body).unwrap();
     store
         .put_with_compile_time(
