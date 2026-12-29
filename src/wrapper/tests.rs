@@ -4832,6 +4832,14 @@ fn cc_entry_qualification_accepts_a_preprocess_output() {
         "object compiles re-check include-dir names before store"
     );
     assert!(
+        cc_store_revalidates_include_dirs(crate::compiler::cc::CompileMode::Preprocess),
+        "preprocess stores re-check include-dir names before store"
+    );
+    assert!(
+        cc_store_revalidates_include_dirs(crate::compiler::cc::CompileMode::Assemble),
+        "assemble stores re-check include-dir names before store"
+    );
+    assert!(
         !cc_store_revalidates_include_dirs(crate::compiler::cc::CompileMode::Link),
         "links have no include-dir snapshot and must still store"
     );
@@ -12772,10 +12780,16 @@ fn a_deferred_cc_compile_is_stored_unless_a_peer_beat_it_or_an_input_moved() {
         "a compile re-checks its include dirs"
     );
     assert!(
-        cc_include_dirs_hold(CompileMode::Preprocess, || panic!(
-            "re-checked a preprocess"
-        )),
-        "only a compile re-checks"
+        !cc_include_dirs_hold(CompileMode::Preprocess, || false),
+        "a preprocess store re-checks its include dirs"
+    );
+    assert!(
+        !cc_include_dirs_hold(CompileMode::Assemble, || false),
+        "an assemble store re-checks its include dirs"
+    );
+    assert!(
+        cc_include_dirs_hold(CompileMode::Link, || panic!("re-checked a link")),
+        "only a link skips the include-dir check"
     );
     assert!(cc_restore_committed(false, true));
     assert!(

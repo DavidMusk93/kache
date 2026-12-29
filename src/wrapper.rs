@@ -3090,11 +3090,12 @@ fn cc_preprocess_restore_target(
 }
 
 fn cc_store_revalidates_include_dirs(mode: crate::compiler::cc::CompileMode) -> bool {
-    mode == crate::compiler::cc::CompileMode::Compile
+    !matches!(mode, crate::compiler::cc::CompileMode::Link)
 }
 
 /// Whether the include dirs still resolve every name the way the key saw
-/// them. Only a compile re-checks; `names_still_match` does the work.
+/// them. Every mode that keys a read set re-checks; link mode does not, and
+/// `names_still_match` does the work.
 fn cc_include_dirs_hold(
     mode: crate::compiler::cc::CompileMode,
     names_still_match: impl FnOnce() -> bool,
@@ -9802,7 +9803,7 @@ fn cc_compile_before_key(
         config.test_lease.as_deref(),
     );
     let compile_start = std::time::Instant::now();
-    let compiled = compiler.execute_capturing_inputs(parsed, file_hasher);
+    let compiled = compiler.execute_capturing_inputs(parsed, file_hasher, &config.cache_dir);
     miss_guard.record_compile_rss(crate_name);
     drop(miss_guard);
     let (result, inputs) = match compiled {

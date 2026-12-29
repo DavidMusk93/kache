@@ -8419,6 +8419,698 @@ fn assert_indirect_paste_refused(text: &str) {
     );
 }
 
+/// A pasted macro that may name a header probe has no static shadowing proof.
+/// The key must still be taken, from the preprocessor expansion hash and the
+/// walked include dirs, instead of passing the compile through uncached. The
+/// expansion hash covers probes the walked digest cannot list: system include
+/// directories and extension-filtered targets.
+#[cfg(unix)]
+#[test]
+fn pasted_header_probe_keys_on_expansion_and_walked_dirs() {
+    use kache_store::file_hash::FileHashCache;
+
+    let _lock = crate::test_support::process_state_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["bin", "home", "tmp", "inc", "sysinc", "cache"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    let header =
+        "#define CAT_(a, b) a##b\n#define CAT(a, b) CAT_(a, b)\n#define HAS(x) __has_include(x)\n";
+    fs::write(
+        root.join("unit.c"),
+        "#include \"header.h\"\n#if CAT(H, AS)(<optional.h>)\nint x;\n#endif\n#if CAT(H, AS)(<optional.ipp>)\nint y;\n#endif\n",
+    )
+    .unwrap();
+    fs::write(root.join("inc/header.h"), header).unwrap();
+    kache_fs::testutil::write_executable(
+        &root.join("bin/fake-cc"),
+        r#"#!/bin/sh
+mode=compile
+out=unit.o
+dep=
+src=
+sysdir=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --version) printf 'fake clang 1.0\n'; exit 0 ;;
+        "-###") printf '"clang" "-cc1" "unit.c"\n' >&2; exit 0 ;;
+        -E) mode=preprocess ;;
+        -o) out=$2; shift ;;
+        -MF) dep=$2; shift ;;
+        -isystem) sysdir=$2; shift ;;
+        *.c) src=$1 ;;
+    esac
+    shift
+done
+if [ -n "$dep" ]; then
+    printf 'target: %s inc/header.h\n' "$src" > "$dep"
+fi
+if [ "$mode" = preprocess ]; then
+    # Emulate -E -P: expanded text only, without directives or line markers.
+    printf 'int unit_token;\nint header_token;\n'
+    if [ -f inc/optional.h ]; then printf 'int optional_token;\n'; fi
+    if [ -f inc/optional.ipp ]; then printf 'int ipp_token;\n'; fi
+    if [ -n "$sysdir" ] && [ -f "$sysdir/optional.h" ]; then printf 'int sys_token;\n'; fi
+else
+    printf 'obj' > "$out"
+fi
+"#,
+    );
+    let home = root.join("home");
+    let temp = root.join("tmp");
+    let env = InvocationEnv::from_parts(
+        [
+            ("PATH", "bin".into()),
+            ("HOME", home.as_os_str().to_owned()),
+            ("TMPDIR", temp.as_os_str().to_owned()),
+        ],
+        Some(root.clone()),
+        Some(home),
+        temp,
+    );
+    let compiler = CcCompiler::new().with_invocation_env(&env);
+    let argv = s(&[
+        "fake-cc", "-c", "unit.c", "-Iinc", "-isystem", "sysinc", "-o", "unit.o",
+    ]);
+    let parsed = compiler.parse(&argv).unwrap();
+    let cache = FileHashCache::open(&root.join("cache/index.db")).unwrap();
+    let new_hasher =
+        || crate::cache_key::FileHasher::from_cache_for(FileHashCache::Borrowed(cache.db()), &env);
+    let path_normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let key_with_start = |discovery, start_ns: Option<i64>| -> Result<CcKeyOutcome> {
+        let mut hasher = new_hasher();
+        if let Some(start_ns) = start_ns {
+            hasher.arm_too_new_guard(start_ns, 0);
+        }
+        compiler.cache_key_with(
+            &parsed,
+            &KeyCtx {
+                invocation_env: &env,
+                file_hasher: &hasher,
+                path_normalizer: &path_normalizer,
+                cache_dir: &root.join("cache"),
+                key_salt: None,
+                key_env_vars: &[],
+                extra_inputs_digest: None,
+                build_script_inputs_digest: None,
+            },
+            discovery,
+        )
+    };
+    let key_with = |discovery| key_with_start(discovery, None);
+    let expansion_key = || match key_with(CcKeyDiscovery::Expansion).unwrap() {
+        CcKeyOutcome::Key(key) => key,
+        CcKeyOutcome::Deferred(_) => panic!("an expansion key is never deferred"),
+    };
+    let settle = || {
+        crate::test_support::settle_writes(&[root.as_path()]);
+        let mut dirs = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            dirs.push(dir.clone());
+            if let Ok(read) = fs::read_dir(&dir) {
+                for entry in read.flatten() {
+                    if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                        stack.push(entry.path());
+                    }
+                }
+            }
+        }
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let now = crate::cache_key::stamp_clock_ns();
+            if dirs.iter().all(|dir| !cc_probe_dir_written_since(dir, now)) {
+                break;
+            }
+        }
+    };
+    settle();
+    let first = expansion_key();
+    assert_eq!(expansion_key(), first, "the fallback key is deterministic");
+    assert!(
+        compiler.include_dir_names_still_match(&parsed),
+        "a fresh fallback key must still match its includes"
+    );
+    // Store-time revalidation must notice a probe target that appears in a
+    // system include dir, which the walked user-dir digest cannot list.
+    fs::write(root.join("sysinc/optional.h"), "#define SYS 1\n").unwrap();
+    assert!(
+        !compiler.include_dir_names_still_match(&parsed),
+        "a probe target appearing in a system dir must invalidate the key at store time"
+    );
+    fs::remove_file(root.join("sysinc/optional.h")).unwrap();
+    assert!(
+        !compiler.include_dir_names_still_match(&parsed),
+        "a probe directory changed since the key stays refused until a fresh key"
+    );
+    settle();
+    assert_eq!(expansion_key(), first);
+    assert!(
+        compiler.include_dir_names_still_match(&parsed),
+        "a fresh key after the probe directory changed holds again"
+    );
+    // The probed header is in a user include dir and is extension-filtered
+    // from the walked digest, so only the expansion hash can notice it.
+    fs::write(root.join("inc/optional.ipp"), "#define IPP 1\n").unwrap();
+    assert_ne!(
+        expansion_key(),
+        first,
+        "an extension-filtered probe target must change the key"
+    );
+    fs::remove_file(root.join("inc/optional.ipp")).unwrap();
+    assert_eq!(expansion_key(), first);
+    // A system include dir is outside the walked user include dirs.
+    fs::write(root.join("sysinc/optional.h"), "#define SYS 1\n").unwrap();
+    assert_ne!(
+        expansion_key(),
+        first,
+        "a probe target in a system include dir must change the key"
+    );
+    fs::remove_file(root.join("sysinc/optional.h")).unwrap();
+    assert_eq!(expansion_key(), first);
+    // A probe target appearing in a user include dir changes the key and
+    // invalidates store revalidation even when the read set is unchanged.
+    fs::write(root.join("inc/optional.h"), "#define OPTIONAL 1\n").unwrap();
+    assert!(
+        !compiler.include_dir_names_still_match(&parsed),
+        "a probe target appearing in a user dir must invalidate the key at store time"
+    );
+    settle();
+    let with_probe = expansion_key();
+    assert_ne!(
+        with_probe, first,
+        "a probe target appearing in a user include dir must change the key"
+    );
+    assert!(
+        compiler.include_dir_names_still_match(&parsed),
+        "a fresh key taken with the probe target holds"
+    );
+    fs::remove_file(root.join("inc/optional.h")).unwrap();
+    assert!(
+        !compiler.include_dir_names_still_match(&parsed),
+        "removing the probe target after the key still refuses until a fresh key"
+    );
+    settle();
+    assert_eq!(expansion_key(), first);
+    assert!(compiler.include_dir_names_still_match(&parsed));
+    // A header appearing in a user include dir changes the walked digest
+    // and invalidates store revalidation.
+    fs::write(root.join("inc/shadow.h"), "#define SHADOW 1\n").unwrap();
+    assert!(
+        !compiler.include_dir_names_still_match(&parsed),
+        "a shadowing header appearing in a user dir must invalidate the key at store time"
+    );
+    settle();
+    assert_ne!(
+        expansion_key(),
+        first,
+        "a header appearing in an include dir must change the key"
+    );
+    assert!(compiler.include_dir_names_still_match(&parsed));
+    fs::remove_file(root.join("inc/shadow.h")).unwrap();
+    settle();
+    assert_eq!(expansion_key(), first);
+    assert!(compiler.include_dir_names_still_match(&parsed));
+    // The fake -E output does not change when the header body changes; the
+    // read-set digest must still move the key and invalidate revalidation.
+    fs::write(
+        root.join("inc/header.h"),
+        format!("{header}#define CHANGED 1\n"),
+    )
+    .unwrap();
+    assert!(
+        !compiler.include_dir_names_still_match(&parsed),
+        "a read header changing must invalidate store revalidation even when expansion text is stable"
+    );
+    settle();
+    let changed = expansion_key();
+    assert_ne!(
+        changed, first,
+        "a read header changing must change the key even when expansion text is stable"
+    );
+    assert!(compiler.include_dir_names_still_match(&parsed));
+    fs::write(root.join("inc/header.h"), header).unwrap();
+    assert!(
+        !compiler.include_dir_names_still_match(&parsed),
+        "a read header reverting must invalidate the key taken for its changed body"
+    );
+    settle();
+    assert_eq!(expansion_key(), first);
+    assert!(compiler.include_dir_names_still_match(&parsed));
+
+    // A compile-first run has no expansion yet; the fallback must preprocess
+    // once, prove it read the same set, and produce the same key as the
+    // expansion path.
+    let maps = cc_prefix_maps(&parsed, &[]);
+    let inputs = vec![root.join("unit.c"), root.join("inc/header.h")];
+    let mapped = inputs
+        .iter()
+        .map(|path| (cc_mapped_path(path, &maps), path.clone()))
+        .collect::<Vec<_>>();
+    let make_fingerprints = || {
+        let hasher = new_hasher();
+        hasher
+            .cc_preprocess_fingerprints(&mapped, &cc_prefix_maps_key(&maps), &|path| {
+                cc_mapped_content_hash(path, &maps)
+            })
+            .unwrap()
+    };
+    let captured_key = |path_bound: bool, start_ns: Option<i64>| -> Result<CcKeyOutcome> {
+        key_with_start(
+            CcKeyDiscovery::Captured(CcCapturedInputs {
+                fingerprints: make_fingerprints(),
+                path_bound,
+                inputs_changed: false,
+            }),
+            start_ns,
+        )
+    };
+    settle();
+    let captured_start = crate::cache_key::stamp_clock_ns();
+    let captured = match captured_key(false, Some(captured_start)).unwrap() {
+        CcKeyOutcome::Key(key) => key,
+        CcKeyOutcome::Deferred(_) => panic!("a captured read set must produce a key"),
+    };
+    assert_eq!(
+        captured, first,
+        "captured and expansion fallbacks must agree"
+    );
+    assert!(
+        compiler.include_dir_names_still_match(&parsed),
+        "a captured fallback key must still match its includes"
+    );
+    // The object is path-bound even though the expansion does not spell a
+    // checkout root; the effective key must keep the roots.
+    let captured_bound = match captured_key(true, Some(captured_start)).unwrap() {
+        CcKeyOutcome::Key(key) => key,
+        CcKeyOutcome::Deferred(_) => panic!("a captured read set must produce a key"),
+    };
+    assert_ne!(
+        captured_bound, first,
+        "a captured path-bound object must keep its checkout roots in the key"
+    );
+    assert!(
+        compiler.include_dir_names_still_match(&parsed),
+        "a path-bound captured fallback key must still match its includes"
+    );
+    // A header changing between the compile and the fallback preprocess must
+    // refuse the key instead of binding the old object to new inputs.
+    settle();
+    let stale_start = crate::cache_key::stamp_clock_ns();
+    let stale = make_fingerprints();
+    fs::write(
+        root.join("inc/header.h"),
+        format!("{header}#define STALE 1\n"),
+    )
+    .unwrap();
+    let refused = key_with_start(
+        CcKeyDiscovery::Captured(CcCapturedInputs {
+            fingerprints: stale,
+            path_bound: false,
+            inputs_changed: false,
+        }),
+        Some(stale_start),
+    );
+    assert!(
+        refused.is_err(),
+        "a read set that changed before the fallback preprocess must refuse the key"
+    );
+    fs::write(root.join("inc/header.h"), header).unwrap();
+    settle();
+    assert_eq!(expansion_key(), first);
+    // A probe target appearing after the compile's fingerprints must refuse
+    // the captured fallback key even though the read set is unchanged.
+    settle();
+    let probe_start = crate::cache_key::stamp_clock_ns();
+    let stale = make_fingerprints();
+    fs::write(root.join("inc/optional.h"), "#define OPTIONAL 1\n").unwrap();
+    let refused = key_with_start(
+        CcKeyDiscovery::Captured(CcCapturedInputs {
+            fingerprints: stale,
+            path_bound: false,
+            inputs_changed: false,
+        }),
+        Some(probe_start),
+    );
+    assert!(
+        refused.is_err(),
+        "a probe target appearing after the compile must refuse the captured fallback key"
+    );
+    fs::remove_file(root.join("inc/optional.h")).unwrap();
+    settle();
+    assert_eq!(expansion_key(), first);
+
+    // The memo row has no proof, so a later run skips compile-first, rejects
+    // the memo and re-derives the same key through the expansion path.
+    settle();
+    let memo_hasher = new_hasher();
+    let memo_start = crate::cache_key::stamp_clock_ns();
+    let _ = captured_key(false, Some(memo_start)).unwrap();
+    compiler.commit_preprocess_memo(&memo_hasher);
+    match key_with(CcKeyDiscovery::Deferrable).unwrap() {
+        CcKeyOutcome::Key(key) => assert_eq!(key, first),
+        CcKeyOutcome::Deferred(_) => {
+            panic!("a recorded memo must not defer compile-first again")
+        }
+    }
+    fs::write(root.join("inc/optional.h"), "#define OPTIONAL 1\n").unwrap();
+    match key_with(CcKeyDiscovery::Deferrable).unwrap() {
+        CcKeyOutcome::Key(key) => {
+            assert_ne!(key, first, "a probe target appearing must change the key");
+        }
+        CcKeyOutcome::Deferred(_) => {
+            panic!("a recorded memo must not defer compile-first again")
+        }
+    }
+    fs::remove_file(root.join("inc/optional.h")).unwrap();
+    match key_with(CcKeyDiscovery::Deferrable).unwrap() {
+        CcKeyOutcome::Key(key) => assert_eq!(key, first),
+        CcKeyOutcome::Deferred(_) => {
+            panic!("a recorded memo must not defer compile-first again")
+        }
+    }
+}
+
+/// The paste fallback key watches every include probe directory from before
+/// the work through store revalidation. Build noise in watched directories is
+/// ignored; absolute and nested probe targets, missing directories appearing
+/// and retargeted include symlinks refuse the key.
+#[cfg(unix)]
+#[test]
+fn pasted_header_probe_watch_tracks_probe_dirs_and_ignores_build_noise() {
+    use kache_store::file_hash::FileHashCache;
+
+    let _lock = crate::test_support::process_state_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in [
+        "bin", "home", "tmp", "inc", "inc/sub", "sysinc", "abs", "cache",
+    ] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let header =
+        "#define CAT_(a, b) a##b\n#define CAT(a, b) CAT_(a, b)\n#define HAS(x) __has_include(x)\n";
+    let abs_probe = root.join("abs/optional.h");
+    fs::write(
+        root.join("unit.c"),
+        format!(
+            "#include \"header.h\"\n#if CAT(H, AS)(<optional.h>)\nint x;\n#endif\n#if __has_include(\"{}\")\nint y;\n#endif\n",
+            abs_probe.display()
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("inc/header.h"), header).unwrap();
+    kache_fs::testutil::write_executable(
+        &root.join("bin/fake-cc"),
+        r#"#!/bin/sh
+mode=compile
+out=unit.o
+dep=
+src=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --version) printf 'fake clang 1.0\n'; exit 0 ;;
+        "-###") printf '"clang" "-cc1" "unit.c"\n' >&2; exit 0 ;;
+        -E) mode=preprocess ;;
+        -o) out=$2; shift ;;
+        -MF) dep=$2; shift ;;
+        *.c) src=$1 ;;
+    esac
+    shift
+done
+if [ -n "$dep" ]; then
+    printf 'target: %s inc/header.h\n' "$src" > "$dep"
+fi
+if [ "$mode" = preprocess ]; then
+    printf 'int unit_token;\nint header_token;\n'
+else
+    printf 'obj' > "$out"
+fi
+"#,
+    );
+    let home = root.join("home");
+    let temp = root.join("tmp");
+    let env = InvocationEnv::from_parts(
+        [
+            ("PATH", "bin".into()),
+            ("HOME", home.as_os_str().to_owned()),
+            ("TMPDIR", temp.as_os_str().to_owned()),
+        ],
+        Some(root.clone()),
+        Some(home),
+        temp,
+    );
+    let compiler = CcCompiler::new().with_invocation_env(&env);
+    let argv = s(&[
+        "fake-cc", "-c", "unit.c", "-Iinc", "-isystem", "sysinc", "-o", "unit.o",
+    ]);
+    let parsed = compiler.parse(&argv).unwrap();
+    let cache = FileHashCache::open(&root.join("cache/index.db")).unwrap();
+    let path_normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let key_for = |parsed: &CcArgs, discovery, start_ns: Option<i64>| -> Result<CcKeyOutcome> {
+        let mut hasher =
+            crate::cache_key::FileHasher::from_cache_for(FileHashCache::Borrowed(cache.db()), &env);
+        if let Some(start_ns) = start_ns {
+            hasher.arm_too_new_guard(start_ns, 0);
+        }
+        compiler.cache_key_with(
+            parsed,
+            &KeyCtx {
+                invocation_env: &env,
+                file_hasher: &hasher,
+                path_normalizer: &path_normalizer,
+                cache_dir: &root.join("cache"),
+                key_salt: None,
+                key_env_vars: &[],
+                extra_inputs_digest: None,
+                build_script_inputs_digest: None,
+            },
+            discovery,
+        )
+    };
+    let expansion_key =
+        |parsed: &CcArgs| match key_for(parsed, CcKeyDiscovery::Expansion, None).unwrap() {
+            CcKeyOutcome::Key(key) => key,
+            CcKeyOutcome::Deferred(_) => panic!("an expansion key is never deferred"),
+        };
+    let settle = || {
+        crate::test_support::settle_writes(&[root.as_path()]);
+        let mut dirs = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            dirs.push(dir.clone());
+            if let Ok(read) = fs::read_dir(&dir) {
+                for entry in read.flatten() {
+                    if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                        stack.push(entry.path());
+                    }
+                }
+            }
+        }
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let now = crate::cache_key::stamp_clock_ns();
+            if dirs.iter().all(|dir| !cc_probe_dir_written_since(dir, now)) {
+                break;
+            }
+        }
+    };
+    settle();
+    let first = expansion_key(&parsed);
+    assert!(
+        compiler.include_dir_names_still_match(&parsed),
+        "a fresh fallback key must hold"
+    );
+    // Compiler outputs, temp files and non-include files in watched dirs are
+    // not probe targets.
+    fs::write(root.join("unit.o"), b"obj").unwrap();
+    fs::write(root.join("tmp/kache-temp.d"), b"x").unwrap();
+    fs::write(root.join("inc/foo.o"), b"obj").unwrap();
+    fs::write(root.join(".hidden"), b"x").unwrap();
+    assert!(
+        compiler.include_dir_names_still_match(&parsed),
+        "build outputs and temp files must not dirty the probe watch"
+    );
+    // An absolute literal probe outside every include dir is covered by its
+    // parent directory.
+    fs::write(&abs_probe, b"#define ABS 1\n").unwrap();
+    assert!(
+        !compiler.include_dir_names_still_match(&parsed),
+        "a probe target in an absolute probe parent must dirty the watch"
+    );
+    fs::remove_file(&abs_probe).unwrap();
+    settle();
+    assert_eq!(expansion_key(&parsed), first);
+    assert!(compiler.include_dir_names_still_match(&parsed));
+    // A nested probe target below an include dir.
+    fs::write(root.join("inc/sub/optional.h"), b"#define SUB 1\n").unwrap();
+    assert!(
+        !compiler.include_dir_names_still_match(&parsed),
+        "a nested probe target must dirty the watch"
+    );
+    fs::remove_file(root.join("inc/sub/optional.h")).unwrap();
+    settle();
+    assert_eq!(expansion_key(&parsed), first);
+    // A missing probe directory that appears while the compile runs.
+    let missing_argv = s(&[
+        "fake-cc",
+        "-c",
+        "unit.c",
+        "-Iinc",
+        "-Imissing",
+        "-isystem",
+        "sysinc",
+        "-o",
+        "unit.o",
+    ]);
+    let missing = compiler.parse(&missing_argv).unwrap();
+    let missing_key = expansion_key(&missing);
+    assert!(compiler.include_dir_names_still_match(&missing));
+    fs::create_dir(root.join("missing")).unwrap();
+    assert!(
+        !compiler.include_dir_names_still_match(&missing),
+        "a missing probe directory appearing must dirty the watch"
+    );
+    fs::remove_dir(root.join("missing")).unwrap();
+    settle();
+    assert_eq!(expansion_key(&missing), missing_key);
+    // Retargeting an include symlink changes where probes resolve.
+    std::os::unix::fs::symlink(root.join("inc"), root.join("linkinc")).unwrap();
+    let link_argv = s(&[
+        "fake-cc",
+        "-c",
+        "unit.c",
+        "-Ilinkinc",
+        "-isystem",
+        "sysinc",
+        "-o",
+        "unit.o",
+    ]);
+    let link = compiler.parse(&link_argv).unwrap();
+    let _ = expansion_key(&link);
+    assert!(compiler.include_dir_names_still_match(&link));
+    fs::remove_file(root.join("linkinc")).unwrap();
+    std::os::unix::fs::symlink(root.join("sysinc"), root.join("linkinc")).unwrap();
+    assert!(
+        !compiler.include_dir_names_still_match(&link),
+        "retargeting a probe include symlink must dirty the watch"
+    );
+}
+
+/// The portable listing backend and the late-added directory stamp check
+/// refuse probe changes and fail closed when watching is unavailable.
+#[cfg(unix)]
+#[test]
+fn pasted_header_probe_watch_listing_and_late_dirs() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["bin", "home", "tmp", "inc", "inc/sub", "sysinc", "cache"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    fs::write(root.join("unit.c"), "int x;\n").unwrap();
+    let home = root.join("home");
+    let temp = root.join("tmp");
+    let env = InvocationEnv::from_parts(
+        [
+            ("PATH", "bin".into()),
+            ("HOME", home.as_os_str().to_owned()),
+            ("TMPDIR", temp.as_os_str().to_owned()),
+        ],
+        Some(root.clone()),
+        Some(home),
+        temp,
+    );
+    let parsed = CcArgs::parse_for(
+        &s(&[
+            "cc", "-c", "unit.c", "-Iinc", "-isystem", "sysinc", "-o", "unit.o",
+        ]),
+        &env,
+    )
+    .unwrap();
+    let dirs = cc_probe_dirs(&parsed, &[]).unwrap();
+    let settle = || {
+        let mut all = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            all.push(dir.clone());
+            if let Ok(read) = fs::read_dir(&dir) {
+                for entry in read.flatten() {
+                    if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                        stack.push(entry.path());
+                    }
+                }
+            }
+        }
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let now = crate::cache_key::stamp_clock_ns();
+            if all.iter().all(|dir| !cc_probe_dir_written_since(dir, now)) {
+                break;
+            }
+        }
+    };
+    settle();
+    let mut watch =
+        CcProbeWatch::start_listing(&parsed, &dirs, Some(crate::cache_key::stamp_clock_ns()));
+    assert!(watch.hold());
+    fs::write(root.join("unit.o"), b"obj").unwrap();
+    fs::write(root.join("tmp/scratch.tmp"), b"x").unwrap();
+    fs::write(root.join("inc/foo.o"), b"obj").unwrap();
+    assert!(
+        watch.hold(),
+        "own object, temp files and build artifacts are ignored"
+    );
+    fs::write(root.join("inc/optional.h"), b"x").unwrap();
+    assert!(!watch.hold(), "a probe target appearing must refuse");
+    fs::remove_file(root.join("inc/optional.h")).unwrap();
+    assert!(!watch.hold(), "a refused watch stays refused");
+    // Deep directories are compared and checked against the late reference.
+    settle();
+    let reference = crate::cache_key::stamp_clock_ns();
+    let mut deep = CcProbeWatch::start_listing(&parsed, &dirs, Some(reference));
+    let deep_dirs: Vec<(PathBuf, usize)> = dirs
+        .iter()
+        .cloned()
+        .map(|dir| (dir, CC_PROBE_WATCH_MAX_DEPTH))
+        .collect();
+    deep.add_dirs(&deep_dirs, true);
+    assert!(deep.hold());
+    fs::write(root.join("inc/sub/optional.h"), b"x").unwrap();
+    assert!(!deep.hold(), "a nested probe target must refuse");
+    // A directory written since the reference refuses a late add.
+    fs::write(root.join("inc/late.h"), b"x").unwrap();
+    let mut late = CcProbeWatch::start_listing(&parsed, &[], Some(reference));
+    late.add_dirs(&[(root.join("inc"), 0)], true);
+    assert!(
+        !late.hold(),
+        "a directory written since the reference must refuse"
+    );
+    // An unavailable watcher fails closed.
+    let mut unavailable = CcProbeWatch::unavailable("test");
+    unavailable.add_dirs(
+        &dirs.iter().cloned().map(|dir| (dir, 0)).collect::<Vec<_>>(),
+        false,
+    );
+    assert!(!unavailable.hold());
+    // Linux inotify sees a probe target that is created and removed before
+    // the hold.
+    #[cfg(target_os = "linux")]
+    {
+        settle();
+        let mut inotify =
+            CcProbeWatch::start(&parsed, &dirs, Some(crate::cache_key::stamp_clock_ns()));
+        assert!(inotify.hold());
+        fs::write(root.join("inc/transient.h"), b"x").unwrap();
+        fs::remove_file(root.join("inc/transient.h")).unwrap();
+        assert!(
+            !inotify.hold(),
+            "a transient probe target must refuse the inotify watch"
+        );
+    }
+}
+
 #[test]
 fn header_probe_indirect_numeric_paste_is_not_a_probe_error() {
     for text in [
@@ -8936,6 +9628,7 @@ fn a_probe_rechecks_a_symlink_whose_target_appears_after_the_key() {
             stamps,
             order: None,
             lookups: None,
+            paste: None,
         }));
     assert!(compiler.include_dir_names_still_match(&parsed));
     fs::write(&target, "int value;\n").unwrap();
@@ -9660,6 +10353,7 @@ fn a_stamped_recheck_notices_a_header_added_after_the_key() {
                 stamps,
                 order: None,
                 lookups: None,
+                paste: None,
             }));
         stamped
     };
@@ -10056,6 +10750,7 @@ fn the_includes_of_a_read_set_are_kept_with_its_memo() {
             stamps,
             order: None,
             lookups: Some(keyed),
+            paste: None,
         }));
     assert!(compiler.include_dir_names_still_match(&parsed));
     fs::remove_file(root.join("no.h")).unwrap();
@@ -15020,7 +15715,9 @@ fn an_unquoted_root_value_binds_the_unit_that_uses_it() {
         assert_eq!(cc_root_value_is_used(&parsed, &maps), bound, "{case}");
         let hasher = crate::cache_key::FileHasher::new_for(&env);
         let compiler = CcCompiler::new().with_invocation_env(&env);
-        let (result, inputs) = compiler.execute_capturing_inputs(&parsed, &hasher).unwrap();
+        let (result, inputs) = compiler
+            .execute_capturing_inputs(&parsed, &hasher, &dir.join("cache"))
+            .unwrap();
         assert_eq!(result.exit_code, 0, "{}", result.stderr);
         assert_eq!(inputs.unwrap().path_bound, bound, "{case}");
         let expansion = run_key_preprocessor(&parsed, &key_preprocess_args(&parsed, &maps));
@@ -15159,7 +15856,9 @@ fn a_compile_first_object_is_bound_by_the_define_it_measures() {
         let run = |define: &str| {
             let args = s(&["cc", define, "-c", "t.c", "-o", "t.o"]);
             let parsed = CcArgs::parse_for(&args, &env).unwrap();
-            let (result, inputs) = compiler.execute_capturing_inputs(&parsed, &hasher).unwrap();
+            let (result, inputs) = compiler
+                .execute_capturing_inputs(&parsed, &hasher, &dir.join("cache"))
+                .unwrap();
             assert_eq!(result.exit_code, 0, "{}", result.stderr);
             inputs.unwrap().path_bound
         };
