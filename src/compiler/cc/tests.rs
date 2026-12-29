@@ -8834,6 +8834,23 @@ fi
             panic!("a recorded memo must not defer compile-first again")
         }
     }
+    // A path-bound compile records the path-bound bit in its memo. The memo
+    // is still rejected for lacking an include proof, but the expansion
+    // fallback must keep the bit so a later run finds the compile-first key.
+    settle();
+    let memo_hasher = new_hasher();
+    let memo_start = crate::cache_key::stamp_clock_ns();
+    let _ = captured_key(true, Some(memo_start)).unwrap();
+    compiler.commit_preprocess_memo(&memo_hasher);
+    match key_with(CcKeyDiscovery::Deferrable).unwrap() {
+        CcKeyOutcome::Key(key) => assert_eq!(
+            key, captured_bound,
+            "a path-bound memo must keep its checkout roots on the expansion path"
+        ),
+        CcKeyOutcome::Deferred(_) => {
+            panic!("a recorded memo must not defer compile-first again")
+        }
+    }
 }
 
 /// The paste fallback key watches every include probe directory from before

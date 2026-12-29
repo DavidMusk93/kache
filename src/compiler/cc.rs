@@ -12307,6 +12307,12 @@ impl CcCompiler {
         let mut memo_shadowing = None;
         // What a rejected memo accepted, still true if it is recorded again.
         let mut accepted = None;
+        // The memo row carries whether the compile's object embedded a checkout
+        // root. A pasted-probe memo is rejected for lacking an include proof,
+        // but its path-bound bit still describes the object this read set
+        // produces; the expansion path must keep it or the two paths key the
+        // same compile differently and never meet.
+        let mut memo_path_bound = false;
         let memo_hit = if matches!(&discovery, CcKeyDiscovery::Captured(_)) {
             None
         } else {
@@ -12322,6 +12328,7 @@ impl CcCompiler {
         let memo_hit = memo_hit
             .map(|hit| -> Result<_> {
                 let (memo_hash, inputs) = (hit.preprocessed_hash, hit.inputs);
+                memo_path_bound = cc_memo_hash_parts(&memo_hash).1;
                 let refused = |why: &str| {
                     tracing::debug!(
                         memo = %memo_hash,
@@ -12697,6 +12704,12 @@ impl CcCompiler {
                 watch.hold(),
                 "cc: an include probe directory changed before the paste fallback key"
             );
+            // The expansion does not spell checkout roots, but the object of
+            // a path-bound compile does; keep the bit the rejected memo
+            // carried so this key matches the compile-first one.
+            if memo_path_bound {
+                self.key_path_bound.set(true);
+            }
             pp_hash = cc_paste_fallback_digest(&read_digest, &fallback_expansion);
             if let Some(pending) = self.pending_preprocess_memo.borrow_mut().as_mut() {
                 pending.preprocessed_hash = cc_memo_hash(&read_digest, self.key_path_bound.get());
