@@ -58,6 +58,9 @@ pub struct ResolvedInvocation {
     pub tokens: Vec<String>,
     pub isysroot: Option<String>,
     pub resource_dir: Option<String>,
+    /// The driver's own include directories (`-internal-isystem` and
+    /// `-internal-externc-isystem`), before path sentinelling.
+    pub include_dirs: Vec<String>,
 }
 
 /// Extract the last non-empty value of a two-token `-flag <value>` pair from
@@ -588,6 +591,7 @@ pub fn resolved_invocation(
             tokens: semantic_tokens(line, windows_aware, per_tu_paths),
             isysroot: extract_cc1_flag_value(flag_toks, "-isysroot"),
             resource_dir: extract_cc1_flag_value(flag_toks, "-resource-dir"),
+            include_dirs: driver_include_dirs(line).unwrap_or_default(),
         });
     }
     extract_gnu_cc1_line(stderr).map(|line| {
@@ -597,6 +601,7 @@ pub fn resolved_invocation(
             tokens: gnu_semantic_tokens(line, windows_aware, per_tu_paths),
             isysroot: extract_cc1_flag_value(flag_toks, "-isysroot"),
             resource_dir: extract_cc1_flag_value(flag_toks, "-resource-dir"),
+            include_dirs: driver_include_dirs(line).unwrap_or_default(),
         }
     })
 }

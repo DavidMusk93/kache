@@ -1454,6 +1454,7 @@ impl crate::probe::Prober for RustdocProber {
             resolved_tokens: None,
             resolved_isysroot: None,
             resolved_resource_dir: None,
+            resolved_include_dirs: Vec::new(),
             host_version_line: None,
         })
     }

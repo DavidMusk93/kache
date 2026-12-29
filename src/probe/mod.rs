@@ -67,7 +67,8 @@ use std::process::Command;
 /// cache miss (re-probe), never a wrong hit.
 ///
 /// 7: `resolved_tokens` keeps the paths in `-D` and prefix-map values.
-pub const PROBE_SCHEMA_VERSION: u32 = 7;
+/// 8: `resolved_include_dirs` records the driver's own include directories.
+pub const PROBE_SCHEMA_VERSION: u32 = 8;
 
 /// The memoized result of probing a compiler.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +96,10 @@ pub struct ResolvedConfig {
     /// tokens before path sentinelling.
     #[serde(default)]
     pub resolved_resource_dir: Option<String>,
+    /// Resolved `-internal-isystem` / `-internal-externc-isystem`
+    /// directories from `cc -###` `-cc1` tokens before path sentinelling.
+    #[serde(default)]
+    pub resolved_include_dirs: Vec<String>,
     /// First line of the **host** compiler's `--version` output — the
     /// C++ compiler a driver compiler (today: `nvcc`) delegates code
     /// generation to. A host upgrade changes emitted objects with the
@@ -203,10 +208,16 @@ impl Prober for CcProber {
         let resolved = dry_run.and_then(|dry_run| {
             dry_run.resolved(req.compiler, req.windows_aware, req.per_tu_paths)
         });
-        let (resolved_tokens, resolved_isysroot, resolved_resource_dir) = match resolved {
-            Some(inv) => (Some(inv.tokens), inv.isysroot, inv.resource_dir),
-            None => (None, None, None),
-        };
+        let (resolved_tokens, resolved_isysroot, resolved_resource_dir, resolved_include_dirs) =
+            match resolved {
+                Some(inv) => (
+                    Some(inv.tokens),
+                    inv.isysroot,
+                    inv.resource_dir,
+                    inv.include_dirs,
+                ),
+                None => (None, None, None, Vec::new()),
+            };
 
         Ok(ResolvedConfig {
             schema_version: PROBE_SCHEMA_VERSION,
@@ -216,6 +227,7 @@ impl Prober for CcProber {
             resolved_tokens,
             resolved_isysroot,
             resolved_resource_dir,
+            resolved_include_dirs,
             host_version_line: None,
         })
     }
@@ -357,6 +369,7 @@ impl Prober for NvccProber {
             resolved_tokens: None,
             resolved_isysroot: None,
             resolved_resource_dir: None,
+            resolved_include_dirs: Vec::new(),
             host_version_line: Some(host_version_line),
         })
     }
@@ -564,6 +577,7 @@ pub(crate) fn probe_compiler_family_for(
                 resolved_tokens: None,
                 resolved_isysroot: None,
                 resolved_resource_dir: None,
+                resolved_include_dirs: Vec::new(),
             },
         );
     }
@@ -1005,6 +1019,7 @@ mod tests {
                 resolved_tokens: None,
                 resolved_isysroot: None,
                 resolved_resource_dir: None,
+                resolved_include_dirs: Vec::new(),
                 host_version_line: None,
             })
         }
@@ -1891,6 +1906,7 @@ printf 'wrapper-cc %s\n' "$selected"
                 resolved_tokens: None,
                 resolved_isysroot: None,
                 resolved_resource_dir: None,
+                resolved_include_dirs: Vec::new(),
                 host_version_line: None,
             },
         );
@@ -1908,6 +1924,7 @@ printf 'wrapper-cc %s\n' "$selected"
                 resolved_tokens: None,
                 resolved_isysroot: None,
                 resolved_resource_dir: None,
+                resolved_include_dirs: Vec::new(),
                 host_version_line: None,
             },
         );
@@ -1925,6 +1942,7 @@ printf 'wrapper-cc %s\n' "$selected"
                 resolved_tokens: None,
                 resolved_isysroot: None,
                 resolved_resource_dir: None,
+                resolved_include_dirs: Vec::new(),
                 host_version_line: None,
             },
         );

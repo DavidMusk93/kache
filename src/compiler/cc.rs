@@ -9370,7 +9370,9 @@ fn collect_include_dir_names(
 
 fn cc_include_name_counts(name: &OsStr) -> bool {
     let Some(ext) = Path::new(name).extension() else {
-        return cc_probe_entry_relevant(name, false);
+        // Keep the name walk conservative: dotfiles without an extension are
+        // tool state, not source headers.
+        return !name.as_encoded_bytes().starts_with(b".");
     };
     let ext = ext.to_string_lossy();
     CC_INCLUDE_DIR_NAME_EXTENSIONS
@@ -9875,11 +9877,9 @@ struct PendingPasteFallback {
     watch: RefCell<CcProbeWatch>,
 }
 
-/// Maximum number of directories one probe watcher registers.
+/// Maximum number of directories one probe watcher registers. Reaching it
+/// refuses the key instead of leaving deeper probe targets unwatched.
 const CC_PROBE_WATCH_MAX_DIRS: usize = 8192;
-/// Subdirectory levels below each probe directory that are watched, so a
-/// nested `<sub/foo.h>` probe target is seen.
-const CC_PROBE_WATCH_MAX_DEPTH: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ProbeWatchKind {
@@ -9919,54 +9919,6 @@ fn cc_probe_entry(path: &Path, name: OsString, metadata: &fs::Metadata) -> Probe
         link: is_symlink.then(|| fs::read_link(path).ok()).flatten(),
         fingerprint,
     }
-}
-
-/// Whether an entry in a probe directory can change a header availability
-/// probe. Compiler and build-tool outputs are ignored so parallel work in a
-/// shared directory does not look like a probe target.
-fn cc_probe_entry_relevant(name: &OsStr, is_dir: bool) -> bool {
-    if is_dir {
-        return true;
-    }
-    let path = Path::new(name);
-    if let Some(extension) = path.extension().and_then(|ext| ext.to_str()) {
-        let extension = extension.to_ascii_lowercase();
-        if matches!(
-            extension.as_str(),
-            "o" | "obj"
-                | "d"
-                | "dep"
-                | "deps"
-                | "a"
-                | "so"
-                | "dylib"
-                | "dll"
-                | "lib"
-                | "exe"
-                | "pdb"
-                | "ilk"
-                | "tmp"
-                | "temp"
-                | "log"
-                | "lock"
-                | "db"
-                | "db-wal"
-                | "db-shm"
-                | "db-journal"
-                | "sqlite"
-                | "sqlite-wal"
-                | "sqlite-shm"
-                | "pyc"
-                | "swp"
-                | "swo"
-                | "bak"
-        ) {
-            return false;
-        }
-        return true;
-    }
-    // Dotfiles without an extension are tool state (`.ninja_log`, `.depend`).
-    !name.as_encoded_bytes().starts_with(b".")
 }
 
 fn cc_lexical_normalize(path: &Path) -> PathBuf {
@@ -10042,9 +9994,12 @@ impl CcProbeIgnore {
         if self.files.contains(path) {
             return true;
         }
-        self.trees.iter().any(|tree| {
-            (path.starts_with(tree) && !watched_dir.starts_with(tree)) || tree.starts_with(path)
-        })
+        // Ignore a directory tree only when it is strictly below an outside
+        // watch, never an ancestor of the ignored tree and never the watched
+        // directory itself.
+        self.trees
+            .iter()
+            .any(|tree| path.starts_with(tree) && !watched_dir.starts_with(tree))
     }
 }
 
@@ -10173,7 +10128,7 @@ fn cc_probe_list_tree(dir: &Path, ignore: &CcProbeIgnore) -> Result<Vec<ProbeEnt
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !cc_probe_entry_relevant(&name, metadata.is_dir()) || ignore.ignored(&path, dir) {
+        if ignore.ignored(&path, dir) {
             continue;
         }
         entries.push(cc_probe_entry(&path, name, &metadata));
@@ -10381,9 +10336,8 @@ impl LinuxInotify {
                 if ignore.ignored(&path, dir) {
                     continue;
                 }
-                let is_dir = event.mask & libc::IN_ISDIR != 0;
                 let relevant = kinds.iter().any(|kind| match kind {
-                    ProbeWatchKind::Tree => cc_probe_entry_relevant(name, is_dir),
+                    ProbeWatchKind::Tree => true,
                     ProbeWatchKind::Child(child) | ProbeWatchKind::Entry(child) => {
                         name == child.as_os_str()
                     }
@@ -10697,6 +10651,54 @@ impl CcProbeWatch {
         }
     }
 
+    /// Watch the nearest existing ancestor of a missing path so creating it
+    /// trips the watcher, and record that the path stays missing.
+    fn watch_missing_path(&mut self, path: &Path) {
+        let mut ancestor = path.parent().map(Path::to_path_buf);
+        let mut found = None;
+        while let Some(current) = ancestor {
+            if let Ok(metadata) = fs::metadata(&current)
+                && metadata.is_dir()
+            {
+                found = Some(current);
+                break;
+            }
+            ancestor = current.parent().map(Path::to_path_buf);
+        }
+        let Some(ancestor) = found else {
+            self.unavailable = Some(format!(
+                "cc: probe path {} has no existing ancestor",
+                path.display()
+            ));
+            return;
+        };
+        let Some((canonical_ancestor, inode)) = cc_dir_identity(&ancestor) else {
+            self.unavailable = Some(format!(
+                "cc: probe ancestor {} cannot be resolved",
+                ancestor.display()
+            ));
+            return;
+        };
+        let child = path
+            .strip_prefix(&ancestor)
+            .ok()
+            .and_then(|rest| rest.components().next())
+            .map(|component| component.as_os_str().to_os_string());
+        if self.checked_paths.insert(path.to_path_buf()) {
+            self.checks.push(ProbeWatchCheck {
+                path: path.to_path_buf(),
+                state: ProbeCheckState::Missing {
+                    ancestor,
+                    canonical: canonical_ancestor.clone(),
+                    inode,
+                },
+            });
+        }
+        if let Some(child) = child {
+            self.watch(&canonical_ancestor, &ProbeWatchKind::Child(child));
+        }
+    }
+
     fn watch_tree(&mut self, dir: &Path, remaining_depth: usize, late: bool, check_self: bool) {
         if self.unavailable.is_some() {
             return;
@@ -10755,39 +10757,63 @@ impl CcProbeWatch {
                 }
                 children.push(path);
             } else if file_type.is_symlink() {
-                let Ok(metadata) = fs::metadata(&path) else {
-                    self.unavailable = Some(format!(
-                        "cc: probe directory {} contains a dangling symlink {}",
-                        dir.display(),
-                        path.display()
-                    ));
-                    return;
-                };
-                if !metadata.is_dir() {
-                    continue;
+                match fs::metadata(&path) {
+                    Ok(metadata) if metadata.is_dir() => {
+                        let Ok(target) = fs::canonicalize(&path) else {
+                            self.unavailable = Some(format!(
+                                "cc: probe symlink {} cannot be resolved",
+                                path.display()
+                            ));
+                            return;
+                        };
+                        if self.ignore.ignored(&target, dir) || self.ignore.ignored(&path, dir) {
+                            continue;
+                        }
+                        if let Some(name) = path.file_name() {
+                            self.watch(dir, &ProbeWatchKind::Entry(name.to_os_string()));
+                        }
+                        if self.checked_paths.insert(path.clone())
+                            && let Some((canonical, inode)) = cc_dir_identity(&path)
+                        {
+                            self.checks.push(ProbeWatchCheck {
+                                path: path.clone(),
+                                state: ProbeCheckState::Dir { canonical, inode },
+                            });
+                        }
+                        children.push(target);
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::NotFound | ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        // A dangling symlink is an ordinary leaf entry: the
+                        // parent tree watch sees it retargeted or removed.
+                        // Watch the nearest existing ancestor of its target so
+                        // creating the target also refuses the key.
+                        if let Some(name) = path.file_name() {
+                            self.watch(dir, &ProbeWatchKind::Entry(name.to_os_string()));
+                        }
+                        if let Ok(link) = fs::read_link(&path) {
+                            let target = if link.is_absolute() {
+                                link
+                            } else {
+                                dir.join(link)
+                            };
+                            let target = cc_lexical_normalize(&target);
+                            self.watch_missing_path(&target);
+                        }
+                    }
+                    Err(_) => {
+                        self.unavailable = Some(format!(
+                            "cc: probe symlink {} cannot be resolved",
+                            path.display()
+                        ));
+                        return;
+                    }
                 }
-                let Ok(target) = fs::canonicalize(&path) else {
-                    self.unavailable = Some(format!(
-                        "cc: probe symlink {} cannot be resolved",
-                        path.display()
-                    ));
-                    return;
-                };
-                if self.ignore.ignored(&target, dir) || self.ignore.ignored(&path, dir) {
-                    continue;
-                }
-                if let Some(name) = path.file_name() {
-                    self.watch(dir, &ProbeWatchKind::Entry(name.to_os_string()));
-                }
-                if self.checked_paths.insert(path.clone())
-                    && let Some((canonical, inode)) = cc_dir_identity(&path)
-                {
-                    self.checks.push(ProbeWatchCheck {
-                        path: path.clone(),
-                        state: ProbeCheckState::Dir { canonical, inode },
-                    });
-                }
-                children.push(target);
             }
         }
         for child in children {
@@ -10859,7 +10885,6 @@ fn cc_probe_dir_late_changed(dir: &Path, ignore: &CcProbeIgnore, reference: i64)
         return true;
     };
     for entry in read.flatten() {
-        let name = entry.file_name();
         let path = entry.path();
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
@@ -10875,7 +10900,7 @@ fn cc_probe_dir_late_changed(dir: &Path, ignore: &CcProbeIgnore, reference: i64)
         if !stamp_written_since(&fingerprint, reference) {
             continue;
         }
-        if ignore.ignored(&path, dir) || !cc_probe_entry_relevant(&name, false) {
+        if ignore.ignored(&path, dir) {
             ignored_recent = true;
         } else {
             relevant_recent = true;
@@ -11776,9 +11801,9 @@ impl CcCompiler {
         let native_msvc = parsed.family == ToolFamily::Msvc;
         // Set for a compile that names a toolchain root.
         let mut driver_answer = None;
-        let (version_line, resolved_tokens, probed_paths) = if native_msvc {
+        let (version_line, resolved_tokens, probed_paths, resolved_include_dirs) = if native_msvc {
             let identity = msvc::identity(parsed, ctx.file_hasher)?;
-            (identity, None, CcProbedPaths::default())
+            (identity, None, CcProbedPaths::default(), Vec::new())
         } else {
             let request = crate::probe::ProbeRequest {
                 compiler: &parsed.program,
@@ -11820,12 +11845,18 @@ impl CcCompiler {
                 }));
                 let tokens = answer.tokens.clone();
                 driver_answer = Some(answer);
-                (resolved.version_line, Some(tokens), probed_paths)
+                (
+                    resolved.version_line,
+                    Some(tokens),
+                    probed_paths,
+                    Vec::new(),
+                )
             } else {
                 (
                     resolved.version_line,
                     resolved.resolved_tokens,
                     probed_paths,
+                    resolved.resolved_include_dirs,
                 )
             }
         };
@@ -11835,6 +11866,7 @@ impl CcCompiler {
         let driver_dirs: Vec<PathBuf> = driver_answer
             .iter()
             .flat_map(|answer| answer.include_dirs.iter().map(PathBuf::from))
+            .chain(resolved_include_dirs.into_iter().map(PathBuf::from))
             .chain(probed_paths.sdk_include_dirs())
             .collect();
         if !native_msvc && resolved_tokens.is_none() && cc_flags_need_resolved_invocation(parsed) {
@@ -12652,9 +12684,12 @@ impl CcCompiler {
                     }
                 }
             }
+            // Full recursive watches: a pasted probe may name any path below
+            // an include directory, so a depth cap would leave deeper targets
+            // unwatched. The cap on watched directories fails closed instead.
             let deep: Vec<(PathBuf, usize)> = cc_probe_dirs(parsed, &driver_dirs)?
                 .into_iter()
-                .map(|dir| (dir, CC_PROBE_WATCH_MAX_DEPTH))
+                .map(|dir| (dir, usize::MAX))
                 .collect();
             watch.add_dirs(&deep, true);
             watch.add_dirs(&extra, true);
@@ -12924,12 +12959,22 @@ impl CcCompiler {
                     .invocation_start_ns()
                     .unwrap_or_else(crate::cache_key::stamp_clock_ns);
                 let watch = match cc_probe_dirs(parsed, &[]) {
-                    Ok(dirs) => CcProbeWatch::start_with_ignores(
-                        parsed,
-                        &dirs,
-                        Some(reference),
-                        &[cache_dir],
-                    ),
+                    Ok(dirs) => {
+                        // Watch the full probe trees before the compile runs:
+                        // a pasted probe can name any nested path, and the
+                        // post-compile expansion must not see a different
+                        // probe state than the compile did.
+                        let mut watch = CcProbeWatch::start_with_ignores(
+                            parsed,
+                            &[],
+                            Some(reference),
+                            &[cache_dir],
+                        );
+                        let full: Vec<(PathBuf, usize)> =
+                            dirs.into_iter().map(|dir| (dir, usize::MAX)).collect();
+                        watch.add_dirs(&full, false);
+                        watch
+                    }
                     Err(error) => CcProbeWatch::unavailable(format!(
                         "cc: probe directories unavailable: {error}"
                     )),

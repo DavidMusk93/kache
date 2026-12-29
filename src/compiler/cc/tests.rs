@@ -8432,8 +8432,17 @@ fn pasted_header_probe_keys_on_expansion_and_walked_dirs() {
     let _lock = crate::test_support::process_state_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    for name in ["bin", "home", "tmp", "inc", "sysinc", "cache"] {
-        fs::create_dir(root.join(name)).unwrap();
+    for name in [
+        "bin",
+        "home",
+        "tmp",
+        "inc",
+        "inc/a/b/c",
+        "sysinc",
+        "implicit",
+        "cache",
+    ] {
+        fs::create_dir_all(root.join(name)).unwrap();
     }
     let header =
         "#define CAT_(a, b) a##b\n#define CAT(a, b) CAT_(a, b)\n#define HAS(x) __has_include(x)\n";
@@ -8454,7 +8463,7 @@ sysdir=
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --version) printf 'fake clang 1.0\n'; exit 0 ;;
-        "-###") printf '"clang" "-cc1" "unit.c"\n' >&2; exit 0 ;;
+        "-###") printf '"clang" "-cc1" "-internal-isystem" "implicit" "unit.c"\n' >&2; exit 0 ;;
         -E) mode=preprocess ;;
         -o) out=$2; shift ;;
         -MF) dep=$2; shift ;;
@@ -8471,6 +8480,8 @@ if [ "$mode" = preprocess ]; then
     printf 'int unit_token;\nint header_token;\n'
     if [ -f inc/optional.h ]; then printf 'int optional_token;\n'; fi
     if [ -f inc/optional.ipp ]; then printf 'int ipp_token;\n'; fi
+    if [ -f inc/a/b/c/optional.h ]; then printf 'int deep_token;\n'; fi
+    if [ -f implicit/optional.h ]; then printf 'int implicit_token;\n'; fi
     if [ -n "$sysdir" ] && [ -f "$sysdir/optional.h" ]; then printf 'int sys_token;\n'; fi
 else
     printf 'obj' > "$out"
@@ -8483,6 +8494,7 @@ fi
         [
             ("PATH", "bin".into()),
             ("HOME", home.as_os_str().to_owned()),
+            ("XDG_CACHE_HOME", root.join("cache").into_os_string()),
             ("TMPDIR", temp.as_os_str().to_owned()),
         ],
         Some(root.clone()),
@@ -8589,6 +8601,38 @@ fi
     );
     fs::remove_file(root.join("sysinc/optional.h")).unwrap();
     assert_eq!(expansion_key(), first);
+    // An implicit system include dir named only by the driver's `-###`
+    // answer must be watched and keyed like an explicit `-isystem`.
+    fs::write(root.join("implicit/optional.h"), "#define IMPLICIT 1\n").unwrap();
+    assert!(
+        !compiler.include_dir_names_still_match(&parsed),
+        "a probe target in an implicit system dir must invalidate the key"
+    );
+    settle();
+    assert_ne!(
+        expansion_key(),
+        first,
+        "a probe target in an implicit system dir must change the key"
+    );
+    fs::remove_file(root.join("implicit/optional.h")).unwrap();
+    settle();
+    assert_eq!(expansion_key(), first);
+    // A probe target nested more than two directories deep is still watched
+    // and keyed; the watcher has no depth cap.
+    fs::write(root.join("inc/a/b/c/optional.h"), "#define DEEP 1\n").unwrap();
+    assert!(
+        !compiler.include_dir_names_still_match(&parsed),
+        "a depth-3 probe target must invalidate the key"
+    );
+    settle();
+    assert_ne!(
+        expansion_key(),
+        first,
+        "a depth-3 probe target must change the key"
+    );
+    fs::remove_file(root.join("inc/a/b/c/optional.h")).unwrap();
+    settle();
+    assert_eq!(expansion_key(), first);
     // A probe target appearing in a user include dir changes the key and
     // invalidates store revalidation even when the read set is unchanged.
     fs::write(root.join("inc/optional.h"), "#define OPTIONAL 1\n").unwrap();
@@ -8663,7 +8707,7 @@ fi
     // once, prove it read the same set, and produce the same key as the
     // expansion path.
     let maps = cc_prefix_maps(&parsed, &[]);
-    let inputs = vec![root.join("unit.c"), root.join("inc/header.h")];
+    let inputs = [root.join("unit.c"), root.join("inc/header.h")];
     let mapped = inputs
         .iter()
         .map(|path| (cc_mapped_path(path, &maps), path.clone()))
@@ -8855,6 +8899,7 @@ fi
         [
             ("PATH", "bin".into()),
             ("HOME", home.as_os_str().to_owned()),
+            ("XDG_CACHE_HOME", root.join("cache").into_os_string()),
             ("TMPDIR", temp.as_os_str().to_owned()),
         ],
         Some(root.clone()),
@@ -8922,16 +8967,30 @@ fi
         compiler.include_dir_names_still_match(&parsed),
         "a fresh fallback key must hold"
     );
-    // Compiler outputs, temp files and non-include files in watched dirs are
-    // not probe targets.
+    // The compiler's own output and its temporary tree are ignored; any
+    // other name in a watched directory can answer a header probe.
     fs::write(root.join("unit.o"), b"obj").unwrap();
     fs::write(root.join("tmp/kache-temp.d"), b"x").unwrap();
-    fs::write(root.join("inc/foo.o"), b"obj").unwrap();
-    fs::write(root.join(".hidden"), b"x").unwrap();
     assert!(
         compiler.include_dir_names_still_match(&parsed),
-        "build outputs and temp files must not dirty the probe watch"
+        "own output and temp files must not dirty the probe watch"
     );
+    fs::write(root.join("inc/foo.o"), b"obj").unwrap();
+    assert!(
+        !compiler.include_dir_names_still_match(&parsed),
+        "a build-artifact extension can still be a probe target"
+    );
+    fs::remove_file(root.join("inc/foo.o")).unwrap();
+    settle();
+    assert_eq!(expansion_key(&parsed), first);
+    fs::write(root.join("inc/.hidden"), b"x").unwrap();
+    assert!(
+        !compiler.include_dir_names_still_match(&parsed),
+        "a dotfile can still be a probe target"
+    );
+    fs::remove_file(root.join("inc/.hidden")).unwrap();
+    settle();
+    assert_eq!(expansion_key(&parsed), first);
     // An absolute literal probe outside every include dir is covered by its
     // parent directory.
     fs::write(&abs_probe, b"#define ABS 1\n").unwrap();
@@ -9006,7 +9065,16 @@ fn pasted_header_probe_watch_listing_and_late_dirs() {
     let _lock = crate::test_support::process_state_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    for name in ["bin", "home", "tmp", "inc", "inc/sub", "sysinc", "cache"] {
+    for name in [
+        "bin",
+        "home",
+        "tmp",
+        "inc",
+        "inc/sub",
+        "inc/a/b/c",
+        "sysinc",
+        "cache",
+    ] {
         fs::create_dir_all(root.join(name)).unwrap();
     }
     fs::write(root.join("unit.c"), "int x;\n").unwrap();
@@ -9016,6 +9084,7 @@ fn pasted_header_probe_watch_listing_and_late_dirs() {
         [
             ("PATH", "bin".into()),
             ("HOME", home.as_os_str().to_owned()),
+            ("XDG_CACHE_HOME", root.join("cache").into_os_string()),
             ("TMPDIR", temp.as_os_str().to_owned()),
         ],
         Some(root.clone()),
@@ -9057,11 +9126,24 @@ fn pasted_header_probe_watch_listing_and_late_dirs() {
     assert!(watch.hold());
     fs::write(root.join("unit.o"), b"obj").unwrap();
     fs::write(root.join("tmp/scratch.tmp"), b"x").unwrap();
+    assert!(watch.hold(), "own object and temp files are ignored");
     fs::write(root.join("inc/foo.o"), b"obj").unwrap();
     assert!(
-        watch.hold(),
-        "own object, temp files and build artifacts are ignored"
+        !watch.hold(),
+        "a build-artifact extension can still be a probe target"
     );
+    fs::remove_file(root.join("inc/foo.o")).unwrap();
+    settle();
+    let mut watch =
+        CcProbeWatch::start_listing(&parsed, &dirs, Some(crate::cache_key::stamp_clock_ns()));
+    assert!(watch.hold());
+    fs::write(root.join("inc/.hidden"), b"x").unwrap();
+    assert!(!watch.hold(), "a dotfile can still be a probe target");
+    fs::remove_file(root.join("inc/.hidden")).unwrap();
+    settle();
+    let mut watch =
+        CcProbeWatch::start_listing(&parsed, &dirs, Some(crate::cache_key::stamp_clock_ns()));
+    assert!(watch.hold());
     fs::write(root.join("inc/optional.h"), b"x").unwrap();
     assert!(!watch.hold(), "a probe target appearing must refuse");
     fs::remove_file(root.join("inc/optional.h")).unwrap();
@@ -9070,15 +9152,46 @@ fn pasted_header_probe_watch_listing_and_late_dirs() {
     settle();
     let reference = crate::cache_key::stamp_clock_ns();
     let mut deep = CcProbeWatch::start_listing(&parsed, &dirs, Some(reference));
-    let deep_dirs: Vec<(PathBuf, usize)> = dirs
-        .iter()
-        .cloned()
-        .map(|dir| (dir, CC_PROBE_WATCH_MAX_DEPTH))
-        .collect();
+    let deep_dirs: Vec<(PathBuf, usize)> =
+        dirs.iter().cloned().map(|dir| (dir, usize::MAX)).collect();
     deep.add_dirs(&deep_dirs, true);
     assert!(deep.hold());
     fs::write(root.join("inc/sub/optional.h"), b"x").unwrap();
     assert!(!deep.hold(), "a nested probe target must refuse");
+    fs::remove_file(root.join("inc/sub/optional.h")).unwrap();
+    settle();
+    let reference = crate::cache_key::stamp_clock_ns();
+    let mut deep = CcProbeWatch::start_listing(&parsed, &dirs, Some(reference));
+    deep.add_dirs(&deep_dirs, true);
+    assert!(deep.hold());
+    fs::write(root.join("inc/a/b/c/optional.h"), b"x").unwrap();
+    assert!(!deep.hold(), "a depth-3 probe target must refuse");
+    fs::remove_file(root.join("inc/a/b/c/optional.h")).unwrap();
+    // A dangling symlink leaf does not make the watcher unavailable; its
+    // target appearing later still refuses the key.
+    let outside = tempfile::tempdir().unwrap();
+    let outside_root = outside.path().canonicalize().unwrap();
+    std::os::unix::fs::symlink(
+        outside_root.join("later/target.h"),
+        root.join("inc/dangling"),
+    )
+    .unwrap();
+    settle();
+    let reference = crate::cache_key::stamp_clock_ns();
+    let mut dangling = CcProbeWatch::start_listing(&parsed, &dirs, Some(reference));
+    dangling.add_dirs(&deep_dirs, true);
+    assert!(
+        dangling.hold(),
+        "a dangling symlink leaf must stay watchable"
+    );
+    fs::create_dir(outside_root.join("later")).unwrap();
+    assert!(
+        !dangling.hold(),
+        "creating a dangling symlink target's parent must refuse"
+    );
+    fs::remove_file(root.join("inc/dangling")).unwrap();
+    settle();
+    let reference = crate::cache_key::stamp_clock_ns();
     // A directory written since the reference refuses a late add.
     fs::write(root.join("inc/late.h"), b"x").unwrap();
     let mut late = CcProbeWatch::start_listing(&parsed, &[], Some(reference));
