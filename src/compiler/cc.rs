@@ -12673,14 +12673,27 @@ impl CcCompiler {
                 .invocation_env
                 .cwd()
                 .context("cc invocation has no working directory")?;
+            let cwd = cc_lexical_normalize(cwd);
             let mut extra: Vec<(PathBuf, usize)> = Vec::new();
-            let mut probe_bases = vec![cwd.to_path_buf()];
+            // The compile working directory is the build output root, where
+            // parallel build tools write logs and objects while the key is
+            // computed. Header probes resolve against include directories and
+            // the directories of read inputs, not the process working
+            // directory, so it is never a probe base on its own. Read inputs
+            // generated directly in the build root keep their own directory
+            // as a probe base only through the include directories that name
+            // it explicitly.
+            let mut probe_bases: Vec<PathBuf> = Vec::new();
             probe_bases.extend(cc_probe_dirs(parsed, &driver_dirs)?);
             if let Some(inputs) = read_inputs.as_deref() {
                 for input in inputs {
-                    if let Some(parent) = absolutize_path(cwd, input).parent() {
-                        probe_bases.push(parent.to_path_buf());
-                        extra.push((parent.to_path_buf(), 0));
+                    if let Some(parent) = absolutize_path(&cwd, input).parent() {
+                        let parent = cc_lexical_normalize(parent);
+                        if parent == cwd {
+                            continue;
+                        }
+                        probe_bases.push(parent.clone());
+                        extra.push((parent, 0));
                     }
                 }
             }

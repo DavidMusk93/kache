@@ -9213,6 +9213,115 @@ fi
     );
 }
 
+/// The compile working directory is not a probe base: header probes resolve
+/// against read-input parents and include directories. Build outputs and tool
+/// logs written there while a pasted-probe key is computed must not refuse it.
+#[cfg(unix)]
+#[test]
+fn pasted_header_probe_key_ignores_compile_cwd_build_noise() {
+    use kache_store::file_hash::FileHashCache;
+
+    let _lock = crate::test_support::process_state_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["bin", "home", "tmp", "src", "inc", "cache"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    // The generated header lives in the compile working directory (the build
+    // root), while the source lives outside it, as in a ninja build.
+    let header =
+        "#define CAT_(a, b) a##b\n#define CAT(a, b) CAT_(a, b)\n#define HAS(x) __has_include(x)\n";
+    fs::write(
+        root.join("src/unit.c"),
+        "#if CAT(H, AS)(<optional.h>)\nint x;\n#endif\n#if __has_include(<direct.h>)\nint y;\n#endif\n",
+    )
+    .unwrap();
+    fs::write(root.join("generated.h"), header).unwrap();
+    kache_fs::testutil::write_executable(
+        &root.join("bin/fake-cc"),
+        r#"#!/bin/sh
+mode=compile
+out=unit.o
+dep=
+src=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --version) printf 'fake clang 1.0\n'; exit 0 ;;
+        "-###") printf '"clang" "-cc1" "unit.c"\n' >&2; exit 0 ;;
+        -E) mode=preprocess ;;
+        -o) out=$2; shift ;;
+        -MF) dep=$2; shift ;;
+        *.c) src=$1 ;;
+    esac
+    shift
+done
+if [ -n "$dep" ]; then
+    printf 'target: %s generated.h\n' "$src" > "$dep"
+fi
+if [ "$mode" = preprocess ]; then
+    # Parallel build noise in the compile working directory: ninja log/deps
+    # writes and a sibling unit's object output.
+    printf 'log\n' >> .ninja_log
+    printf 'deps\n' >> .ninja_deps
+    printf 'obj' > sibling.o.tmp
+    printf 'int unit_token;\nint generated_token;\n'
+    if [ -f inc/optional.h ]; then printf 'int optional_token;\n'; fi
+else
+    printf 'obj' > "$out"
+fi
+"#,
+    );
+    let home = root.join("home");
+    let temp = root.join("tmp");
+    let env = InvocationEnv::from_parts(
+        [
+            ("PATH", "bin".into()),
+            ("HOME", home.as_os_str().to_owned()),
+            ("XDG_CACHE_HOME", root.join("cache").into_os_string()),
+            ("TMPDIR", temp.as_os_str().to_owned()),
+        ],
+        Some(root.clone()),
+        Some(home),
+        temp,
+    );
+    let compiler = CcCompiler::new().with_invocation_env(&env);
+    let argv = s(&["fake-cc", "-c", "src/unit.c", "-Iinc", "-o", "unit.o"]);
+    let parsed = compiler.parse(&argv).unwrap();
+    let cache = FileHashCache::open(&root.join("cache/index.db")).unwrap();
+    let path_normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let expansion_key = || -> Result<String> {
+        let hasher =
+            crate::cache_key::FileHasher::from_cache_for(FileHashCache::Borrowed(cache.db()), &env);
+        match compiler.cache_key_with(
+            &parsed,
+            &KeyCtx {
+                invocation_env: &env,
+                file_hasher: &hasher,
+                path_normalizer: &path_normalizer,
+                cache_dir: &root.join("cache"),
+                key_salt: None,
+                key_env_vars: &[],
+                extra_inputs_digest: None,
+                build_script_inputs_digest: None,
+            },
+            CcKeyDiscovery::Expansion,
+        )? {
+            CcKeyOutcome::Key(key) => Ok(key),
+            CcKeyOutcome::Deferred(_) => panic!("an expansion key is never deferred"),
+        }
+    };
+    let first = expansion_key().expect("cwd build noise must not refuse the paste fallback key");
+    assert!(
+        compiler.include_dir_names_still_match(&parsed),
+        "a fresh fallback key must hold despite cwd build noise"
+    );
+    assert_eq!(
+        expansion_key().unwrap(),
+        first,
+        "cwd build noise must not change the fallback key"
+    );
+}
+
 /// The portable listing backend and the late-added directory stamp check
 /// refuse probe changes and fail closed when watching is unavailable.
 #[cfg(unix)]
