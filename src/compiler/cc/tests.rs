@@ -5816,6 +5816,58 @@ fn object_root_check_reads_the_object() {
     assert!(cc_object_embeds_mapped_root(&dir.path().join("missing.o"), &maps).is_err());
 }
 
+/// With a companion key the compile keeps an object that spells a mapped
+/// root and reports it path-bound; without one the #1004 gate still drops it.
+#[cfg(unix)]
+#[test]
+fn embedded_root_object_is_bound_and_kept_for_the_path_bound_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let source = dir.join("unit.c");
+    fs::write(&source, "int x;\n").unwrap();
+    let program = dir.join("fake-cc");
+    let root = dir.display().to_string();
+    kache_fs::testutil::write_executable(
+        &program,
+        format!(
+            "#!/bin/sh\nout=unit.o\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --version) printf 'fixture gcc 1.0\\n'; exit 0 ;;\n    -###) exit 0 ;;\n    -o) out=$2; shift ;;\n  esac\n  shift\ndone\nprintf 'obj {root}/x' > \"$out\"\n"
+        ),
+    );
+    let env = InvocationEnv::from_parts(
+        [("PATH", dir.to_string_lossy().into_owned())],
+        Some(dir.clone()),
+        None,
+        dir.clone(),
+    );
+    let parsed = CcArgs::parse_for(
+        &s(&[program.to_str().unwrap(), "-c", "unit.c", "-o", "unit.o"]),
+        &env,
+    )
+    .unwrap();
+    let compiler = CcCompiler::new().with_invocation_env(&env);
+    let (bound_result, bound) = compiler
+        .execute_with_embedded_root_binding(&parsed, true)
+        .unwrap();
+    assert_eq!(bound_result.exit_code, 0, "{}", bound_result.stderr);
+    assert!(
+        bound,
+        "an object spelling a mapped root must be reported path-bound"
+    );
+    assert!(
+        !bound_result.artifacts.is_empty(),
+        "the bound compile must keep its object"
+    );
+    let (unbound_result, unbound) = compiler
+        .execute_with_embedded_root_binding(&parsed, false)
+        .unwrap();
+    assert_eq!(unbound_result.exit_code, 0, "{}", unbound_result.stderr);
+    assert!(!unbound);
+    assert!(
+        unbound_result.artifacts.is_empty(),
+        "without binding, the root object must not be stored"
+    );
+}
+
 /// #1015: files the assembler reads never reach a depfile, so a TU that
 /// reads one, or defines a macro that could build such a directive, must
 /// not be cached. Look-alikes must not cost C++ TUs.
@@ -8959,6 +9011,7 @@ fi
     };
     crate::test_support::settle_writes(&[root.as_path()]);
     let expansion = key(CcKeyDiscovery::Expansion).unwrap();
+    let companion = compiler.path_bound_key();
     let captured = key(CcKeyDiscovery::Captured(CcCapturedInputs {
         fingerprints: fingerprints(&root.join("inc/header.h")),
         path_bound: true,
@@ -8968,6 +9021,11 @@ fi
     assert_ne!(
         captured, expansion,
         "the fixture must make the path-bound bit change the key"
+    );
+    assert_eq!(
+        companion.as_deref(),
+        Some(captured.as_str()),
+        "a portable key must carry the path-bound companion key"
     );
     compiler.commit_preprocess_memo(&new_hasher());
     // A header in the earlier search directory moves the include to another

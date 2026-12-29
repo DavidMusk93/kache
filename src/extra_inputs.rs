@@ -1140,22 +1140,6 @@ pub(crate) fn digest(
     }
 }
 
-/// Fold a crate's co-located extra inputs into an already-computed key.
-/// A no-op (returns `base` unchanged) when the crate declares none, so it is
-/// safe to call unconditionally from every compiler family's `cache_key`.
-pub(crate) fn apply_extra_inputs(
-    base: String,
-    source_file: Option<&Path>,
-    crate_name: &str,
-    is_primary: bool,
-    file_hasher: &FileHasher<'_>,
-) -> String {
-    match digest(source_file, crate_name, is_primary, file_hasher) {
-        Some(d) => crate::cache_key::fold_labeled(base, "extra_inputs", &d),
-        None => base,
-    }
-}
-
 /// Walk up from the primary source file to the nearest directory containing a
 /// `Cargo.toml`. Cargo invokes rustc with cwd = the package source dir, so a
 /// relative source path is anchored there. Returns `None` outside cargo's

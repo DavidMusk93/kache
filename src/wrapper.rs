@@ -2438,7 +2438,7 @@ fn run_cc_with_store(
         }
         other => other,
     };
-    let cache_key = match keyed {
+    let mut cache_key = match keyed {
         Ok(crate::compiler::cc::CcKeyOutcome::Key(k)) => k,
         Ok(crate::compiler::cc::CcKeyOutcome::Deferred(_)) => {
             unreachable!("a deferred cc key is resolved above")
@@ -2459,6 +2459,7 @@ fn run_cc_with_store(
             };
         }
     };
+    let path_bound_key = compiler.path_bound_key();
     let key_ms = key_start.elapsed().as_millis() as u64;
     tracing::debug!("cc cache key for {}: {}", crate_name, &cache_key[..16]);
 
@@ -2467,12 +2468,29 @@ fn run_cc_with_store(
     let trace_lookup = crate::phase_trace::phase("lookup");
     // A compile that already ran is keyed for storing, not for a hit: its
     // outputs are in place and its diagnostics were shown.
+    let mut lookup_key = cache_key.clone();
     let lookup = if precompiled.is_some() {
         None
     } else {
-        let lookup = lookup_or_miss(crate_name, LOOKUP_BUSY_BUDGET, std::thread::sleep, || {
+        let portable = lookup_or_miss(crate_name, LOOKUP_BUSY_BUDGET, std::thread::sleep, || {
             lookup_local_entry(store, fallback_stores, &cache_key)
         });
+        let lookup = match portable {
+            Some(hit) => Some(hit),
+            None => match path_bound_key.as_deref() {
+                Some(bound_key) => {
+                    let bound =
+                        lookup_or_miss(crate_name, LOOKUP_BUSY_BUDGET, std::thread::sleep, || {
+                            lookup_local_entry(store, fallback_stores, bound_key)
+                        });
+                    if bound.is_some() {
+                        lookup_key = bound_key.to_string();
+                    }
+                    bound
+                }
+                None => None,
+            },
+        };
         drop(trace_lookup);
         lookup
     };
@@ -2483,14 +2501,14 @@ fn run_cc_with_store(
             // Poisoned entry (earlier bug) — evict and recompile.
             tracing::warn!("cc cache entry for {} has no files, evicting", crate_name);
             lookup_rejection = "matching entry has no cached artifacts".to_string();
-            let _ = hit_store.remove_entry(&cache_key);
+            let _ = hit_store.remove_entry(&lookup_key);
         } else if let Some(reason) = cc_cache_entry_rejection_reason(parsed, &meta) {
             tracing::warn!(
                 "cc cache entry for {} lacks artifacts required by this invocation ({reason}), evicting",
                 crate_name,
             );
             lookup_rejection = reason.to_string();
-            let _ = hit_store.remove_entry(&cache_key);
+            let _ = hit_store.remove_entry(&lookup_key);
         } else {
             let restore_start = std::time::Instant::now();
             let trace_restore = crate::phase_trace::phase("restore");
@@ -2522,14 +2540,14 @@ fn run_cc_with_store(
                 tracing::debug!(
                     "cc local cache hit for {} ({})",
                     crate_name,
-                    &cache_key[..16]
+                    &lookup_key[..16]
                 );
                 let trace_report = crate::phase_trace::phase("event_report");
                 HitCompletion {
                     event_root,
                     crate_name,
                     result: EventResult::LocalHit,
-                    cache_key: &cache_key,
+                    cache_key: &lookup_key,
                     start,
                     key_ms,
                     key_hash_stats: FileHashStats::default(),
@@ -2550,8 +2568,8 @@ fn run_cc_with_store(
         }
     }
 
-    if precompiled.is_none()
-        && let Some(exit) = cc_try_remote_hit(
+    if precompiled.is_none() {
+        if let Some(exit) = cc_try_remote_hit(
             config,
             store,
             compiler,
@@ -2563,9 +2581,26 @@ fn run_cc_with_store(
             start,
             key_ms,
             lookup_ms,
-        )?
-    {
-        return Ok(exit);
+        )? {
+            return Ok(exit);
+        }
+        if let Some(bound_key) = path_bound_key.as_deref()
+            && let Some(exit) = cc_try_remote_hit(
+                config,
+                store,
+                compiler,
+                parsed,
+                &file_hasher,
+                bound_key,
+                crate_name,
+                event_root,
+                start,
+                key_ms,
+                lookup_ms,
+            )?
+        {
+            return Ok(exit);
+        }
     }
 
     // ── Cache miss — compile, then store ─────────────────────────
@@ -2669,7 +2704,8 @@ fn run_cc_with_store(
     }
 
     let _flight = precompiled.as_mut().and_then(|pre| pre.flight.take());
-    let (result, compile_time_ms, inputs_changed) = match precompiled.take() {
+    let bind_embedded = path_bound_key.is_some();
+    let (result, compile_time_ms, inputs_changed, object_path_bound) = match precompiled.take() {
         Some(pre) => {
             // Inputs are fingerprinted after a deferred compile; one written
             // since this invocation started may not be what the compiler
@@ -2677,28 +2713,29 @@ fn run_cc_with_store(
             // capture ran on the outer hasher; this one saw only what the
             // key hashed afterwards, so both verdicts count.
             let changed = captured_inputs_changed || file_hasher.too_new();
-            (pre.result, pre.compile_time_ms, changed)
+            (pre.result, pre.compile_time_ms, changed, false)
         }
         None => {
             let compile_start = std::time::Instant::now();
-            let result = match compiler.execute(parsed) {
-                Ok(r) => r,
-                // A spawn-level failure (missing binary, ENOMEM, fork pressure
-                // under load) must not abort the build: fall back to
-                // passthrough so the configured fallback wrapper still gets a
-                // chance and the user sees the real compiler error rather
-                // than a kache anyhow chain.
-                Err(e) => {
-                    return cc_passthrough_with_event(
-                        config,
-                        parsed,
-                        crate_name,
-                        event_root,
-                        start,
-                        format!("compiler spawn failed: {e}"),
-                    );
-                }
-            };
+            let (result, bound) =
+                match compiler.execute_with_embedded_root_binding(parsed, bind_embedded) {
+                    Ok(r) => r,
+                    // A spawn-level failure (missing binary, ENOMEM, fork pressure
+                    // under load) must not abort the build: fall back to
+                    // passthrough so the configured fallback wrapper still gets a
+                    // chance and the user sees the real compiler error rather
+                    // than a kache anyhow chain.
+                    Err(e) => {
+                        return cc_passthrough_with_event(
+                            config,
+                            parsed,
+                            crate_name,
+                            event_root,
+                            start,
+                            format!("compiler spawn failed: {e}"),
+                        );
+                    }
+                };
             miss_guard.record_compile_rss(crate_name);
             let compile_time_ms = compile_start.elapsed().as_millis() as u64;
             replay_diagnostics(
@@ -2710,9 +2747,17 @@ fn run_cc_with_store(
             // The key hashed the read set before the compile ran; an input
             // written since may not hold the bytes the compiler read.
             let changed = file_hasher.inputs_changed_since_keyed();
-            (result, compile_time_ms, changed)
+            (result, compile_time_ms, changed, bound)
         }
     };
+    if object_path_bound && let Some(bound_key) = path_bound_key.as_deref() {
+        tracing::debug!(
+            "cc: {} object embeds a checkout root; storing under path-bound key {}",
+            crate_name,
+            &bound_key[..16]
+        );
+        cache_key = bound_key.to_string();
+    }
     if inputs_changed {
         tracing::debug!(
             "cc: {} read an input modified during the build; not storing it",

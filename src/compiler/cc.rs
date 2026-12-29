@@ -9566,6 +9566,28 @@ fn cc_memo_hash_parts(hash: &str) -> (&str, bool) {
     }
 }
 
+/// Sorted, deduplicated checkout roots the prefix maps rewrite.
+fn cc_path_bound_roots(prefix_maps: &[CcPrefixMap]) -> Vec<&str> {
+    let mut roots: Vec<&str> = prefix_maps
+        .iter()
+        .map(|map| map.from.as_str())
+        .filter(|from| !from.is_empty())
+        .collect();
+    roots.sort_unstable();
+    roots.dedup();
+    roots
+}
+
+/// Fold the checkout roots into a key hasher at the path-bound position.
+fn cc_fold_path_bound_roots(hasher: &mut blake3::Hasher, roots: &[&str]) {
+    hasher.update(b"path_bound_roots:");
+    for root in roots {
+        hasher.update(root.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.update(b"\n");
+}
+
 /// Make target the compile-first dependency capture writes; never a real file.
 const CC_DIRECT_CAPTURE_TARGET: &str = "__kache_direct_capture";
 
@@ -9807,6 +9829,10 @@ pub struct CcCompiler {
     /// The last key bound itself to this checkout's roots. `execute` stores an
     /// object that embeds a raw root only under such a key.
     key_path_bound: Cell<bool>,
+    /// The path-bound companion key for the last portable key computation.
+    /// The wrapper tries it on a portable lookup miss and stores an object
+    /// that embeds a checkout root under it.
+    path_bound_key: RefCell<Option<String>>,
     /// What the driver answered for a toolchain root, and the question.
     keyed_toolchain: RefCell<Option<KeyedToolchain>>,
     /// Apple SDK and resource-dir paths found by the cached `cc -###` probe
@@ -11164,6 +11190,7 @@ impl CcCompiler {
             pending_include_dir_digest: RefCell::new(None),
             destinations: RefCell::new(None),
             key_path_bound: Cell::new(false),
+            path_bound_key: RefCell::new(None),
             keyed_toolchain: RefCell::new(None),
             probed_paths: RefCell::new(CcProbedPaths::default()),
             paste_probe_watch: RefCell::new(None),
@@ -11737,6 +11764,23 @@ impl Compiler for CcCompiler {
 }
 
 impl CcCompiler {
+    /// The path-bound companion key for the last key computation, when the
+    /// primary key is portable and configured prefix maps name checkout roots.
+    pub(crate) fn path_bound_key(&self) -> Option<String> {
+        self.path_bound_key.borrow().clone()
+    }
+
+    /// Run the compiler and report whether the object embeds a checkout root.
+    /// With `bind_on_embedded_root`, such an object is kept for the caller to
+    /// store under the path-bound key instead of being dropped.
+    pub(crate) fn execute_with_embedded_root_binding(
+        &self,
+        parsed: &CcArgs,
+        bind_on_embedded_root: bool,
+    ) -> Result<(CompileResult, bool)> {
+        self.execute_with_extra_args(parsed, Vec::new(), bind_on_embedded_root)
+    }
+
     /// The key, or the request to compile first when `discovery` allows it
     /// and no memo describes this invocation's read set.
     pub(crate) fn cache_key_with(
@@ -11756,6 +11800,7 @@ impl CcCompiler {
         ctx: &KeyCtx<'_, '_>,
         discovery: CcKeyDiscovery,
     ) -> Result<CcKeyOutcome> {
+        self.path_bound_key.borrow_mut().take();
         if parsed.mode == CompileMode::Link {
             return self.cache_key_for_link(parsed, ctx).map(CcKeyOutcome::Key);
         }
@@ -11766,6 +11811,7 @@ impl CcCompiler {
         // refuse_reasons first): `-c` mode, exactly one source.
         self.pending_preprocess_memo.borrow_mut().take();
         self.key_path_bound.set(false);
+        let captured_discovery = matches!(discovery, CcKeyDiscovery::Captured(_));
         self.keyed_toolchain.take();
         self.probed_paths.take();
         // A captured key keeps the watcher started before its compile.
@@ -12749,27 +12795,31 @@ impl CcCompiler {
         // A read set whose object spells a checkout root is keyed to that
         // checkout: the digest is portable, the roots folded here are not,
         // which is the point. Another checkout reading the same memo folds
-        // its own roots and misses.
-        if self.key_path_bound.get() {
-            let mut roots: Vec<&str> = prefix_maps
-                .iter()
-                .map(|map| map.from.as_str())
-                .filter(|from| !from.is_empty())
-                .collect();
-            roots.sort_unstable();
-            roots.dedup();
-            hasher.update(b"path_bound_roots:");
-            for root in &roots {
-                hasher.update(root.as_bytes());
-                hasher.update(b"\0");
-            }
-            hasher.update(b"\n");
+        // its own roots and misses. A portable key keeps a path-bound
+        // companion: the object scan after a compile can find a root the
+        // expansion never named (command-line records, debug strings), and
+        // the store needs the checkout-bound key without redoing the probes.
+        let path_bound = self.key_path_bound.get();
+        let roots = cc_path_bound_roots(&prefix_maps);
+        let mut path_bound_hasher = None;
+        if path_bound {
+            cc_fold_path_bound_roots(&mut hasher, &roots);
             tracing::trace!(
                 target: "kache::cache_key",
                 "[key:{}] path_bound_roots={}",
                 trace_name,
                 roots.len()
             );
+        } else if !captured_discovery && !roots.is_empty() {
+            let mut companion = hasher.clone();
+            cc_fold_path_bound_roots(&mut companion, &roots);
+            tracing::trace!(
+                target: "kache::cache_key",
+                "[key:{}] path_bound_companion_roots={}",
+                trace_name,
+                roots.len()
+            );
+            path_bound_hasher = Some(companion);
         }
         if let Some(pending) = self.pending_preprocess_memo.borrow_mut().as_mut() {
             pending.preprocessed_hash.push('@');
@@ -12826,10 +12876,20 @@ impl CcCompiler {
             hasher.update(b"include_dir_mode:");
             hasher.update(include_dir_mode.as_bytes());
             hasher.update(b"\n");
+            if let Some(companion) = path_bound_hasher.as_mut() {
+                companion.update(b"include_dir_mode:");
+                companion.update(include_dir_mode.as_bytes());
+                companion.update(b"\n");
+            }
         }
         hasher.update(b"include_dir_names:");
         hasher.update(include_dir_digest.as_bytes());
         hasher.update(b"\n");
+        if let Some(companion) = path_bound_hasher.as_mut() {
+            companion.update(b"include_dir_names:");
+            companion.update(include_dir_digest.as_bytes());
+            companion.update(b"\n");
+        }
         tracing::trace!(
             target: "kache::cache_key",
             "[key:{}] include_dir_names={} mode={}",
@@ -12839,6 +12899,7 @@ impl CcCompiler {
         );
 
         let key = hasher.finalize().to_hex().to_string();
+        let path_bound_key = path_bound_hasher.map(|hasher| hasher.finalize().to_hex().to_string());
         // A cc-rs crate's C sources can carry the same out-of-band inputs as
         // its Rust siblings; the crate dir is the source file's nearest
         // enclosing `Cargo.toml`. Reaching cache_key means refuse_reasons
@@ -12852,20 +12913,31 @@ impl CcCompiler {
             1,
             "cc cache_key expects a single-source compile (refuse_reasons gates the rest)"
         );
-        let key = crate::extra_inputs::apply_extra_inputs(
-            key,
+        let extra_inputs = crate::extra_inputs::digest(
             parsed.sources.first().map(|p| p.as_path()),
             &trace_name,
             true,
             ctx.file_hasher,
         );
-        let key = crate::cache_key::apply_key_env_vars_in(
-            key,
-            ctx.key_env_vars,
-            &trace_name,
-            ctx.invocation_env,
-        );
-        let key = crate::cache_key::apply_key_salt(key, ctx.key_salt, &trace_name);
+        let finish_key = |key: String| {
+            let key = match &extra_inputs {
+                Some(digest) => crate::cache_key::fold_labeled(key, "extra_inputs", digest),
+                None => key,
+            };
+            let key = crate::cache_key::apply_key_env_vars_in(
+                key,
+                ctx.key_env_vars,
+                &trace_name,
+                ctx.invocation_env,
+            );
+            crate::cache_key::apply_key_salt(key, ctx.key_salt, &trace_name)
+        };
+        let key = finish_key(key);
+        if let Some(companion) = path_bound_key {
+            self.path_bound_key
+                .borrow_mut()
+                .replace(finish_key(companion));
+        }
         tracing::trace!(
             target: "kache::cache_key",
             "[key:{}] final={}",

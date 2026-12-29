@@ -15640,3 +15640,90 @@ fn only_an_automatic_donor_search_reads_the_seed_store() {
     assert!(!reads_seed_store(false, false));
     assert!(!reads_seed_store(false, true));
 }
+
+#[cfg(unix)]
+#[test]
+fn cc_embedded_root_object_is_stored_and_hit_through_the_path_bound_key() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let src = root.join("src");
+    let out = root.join("out");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    let source = src.join("unit.c");
+    let object = out.join("unit.o");
+    std::fs::write(&source, "int x;\n").unwrap();
+    let compiler = root.join("fake-cc");
+    let root_text = root.display().to_string();
+    let compile_log = out.join("compiles.log");
+    let compile_log_text = compile_log.display().to_string();
+    kache_fs::testutil::write_executable(
+        &compiler,
+        format!(
+            "#!/bin/sh\nmode=compile\nout=unit.o\nfor a in \"$@\"; do\n  case \"$a\" in\n    --version) printf 'fixture clang 16.0.6\\n'; exit 0 ;;\n    -###) exit 0 ;;\n    -E) mode=preprocess ;;\n  esac\ndone\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = -o ]; then shift; out=$1; fi\n  shift\ndone\nif [ \"$mode\" = preprocess ]; then\n  printf 'int x;\\n'\nelse\n  printf 'run\\n' >> '{compile_log_text}'\n  printf 'obj %s/x' '{root_text}' > \"$out\"\nfi\n"
+        ),
+    );
+    let mut config = test_config(root.join("cache"));
+    config.deferred_discovery = false;
+    config.min_store_compile_ms = 0;
+    config.remote = Some(crate::config::RemoteConfig {
+        restore_max_size: kache_config::config::DEFAULT_RESTORE_MAX_SIZE,
+        prefix: "artifacts".to_owned(),
+        backend: crate::config::RemoteBackendConfig::Filesystem(
+            crate::config::FilesystemRemoteConfig {
+                root: root.join("remote"),
+                atomic_write_dir: root.join("staging"),
+            },
+        ),
+    });
+    let env = crate::invocation::InvocationEnv::from_parts(
+        [
+            ("PATH", std::ffi::OsString::from("/usr/bin:/bin")),
+            ("KACHE_CACHE_DIR", config.cache_dir.as_os_str().to_owned()),
+            ("KACHE_BASE_DIR", root.as_os_str().to_owned()),
+        ],
+        Some(root.clone()),
+        None,
+        root.clone(),
+    );
+    let argv = [
+        compiler.to_str().unwrap().to_owned(),
+        "-c".to_owned(),
+        "src/unit.c".to_owned(),
+        "-o".to_owned(),
+        "out/unit.o".to_owned(),
+    ];
+    crate::test_support::settle_writes(&[root.as_path()]);
+    assert_eq!(run_cc_for(&config, &argv, &env).unwrap(), 0);
+    let events = crate::events::read_events(&config.event_log_path()).unwrap();
+    let miss = events.last().expect("miss event");
+    assert_eq!(miss.result, EventResult::Miss);
+    assert!(
+        miss.store_output_blobs > 0,
+        "an embedded-root object must be stored under the path-bound key"
+    );
+    assert!(
+        std::fs::read_to_string(&object)
+            .unwrap()
+            .contains(&root_text)
+    );
+
+    std::fs::remove_file(&object).unwrap();
+    crate::test_support::settle_writes(&[root.as_path()]);
+    assert_eq!(run_cc_for(&config, &argv, &env).unwrap(), 0);
+    let events = crate::events::read_events(&config.event_log_path()).unwrap();
+    let hit = events.last().expect("hit event");
+    assert_eq!(hit.result, EventResult::LocalHit);
+    assert_eq!(hit.cache_key, miss.cache_key);
+    assert_eq!(
+        std::fs::read_to_string(&compile_log).unwrap(),
+        "run\n",
+        "a local hit must not re-run the compiler"
+    );
+    assert!(
+        std::fs::read_to_string(&object)
+            .unwrap()
+            .contains(&root_text)
+    );
+}
