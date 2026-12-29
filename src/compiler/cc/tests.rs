@@ -8851,6 +8851,145 @@ fi
             panic!("a recorded memo must not defer compile-first again")
         }
     }
+    assert!(
+        compiler.include_dir_names_still_match(&parsed),
+        "a rejected path-bound paste memo must keep store revalidation holding"
+    );
+}
+
+/// A memo rejected for another reason must still carry its path-bound bit
+/// into the expansion fallback, even when no pasted probe is involved.
+#[cfg(unix)]
+#[test]
+fn rejected_memo_keeps_path_bound_bit_on_expansion_fallback() {
+    use kache_store::file_hash::FileHashCache;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    for name in ["bin", "home", "tmp", "cache", "first", "inc"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let source = root.join("unit.c");
+    let header = "#define HEADER_VALUE 1\n";
+    fs::write(&source, "#include \"header.h\"\nint unit_token;\n").unwrap();
+    fs::write(root.join("inc/header.h"), header).unwrap();
+    kache_fs::testutil::write_executable(
+        &root.join("bin/fake-cc"),
+        r#"#!/bin/sh
+mode=compile
+out=unit.o
+dep=
+src=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --version) printf 'fixture gcc 1.0\n'; exit 0 ;;
+        -###) exit 0 ;;
+        -E) mode=preprocess ;;
+        -o) out=$2; shift ;;
+        -MF) dep=$2; shift ;;
+        *.c) src=$1 ;;
+    esac
+    shift
+done
+if [ -n "$dep" ]; then
+    header=inc/header.h
+    if [ -f first/header.h ]; then header=first/header.h; fi
+    printf 'target: %s %s\n' "$src" "$header" > "$dep"
+fi
+if [ "$mode" = preprocess ]; then
+    printf 'int unit_token;\n'
+else
+    printf 'obj' > "$out"
+fi
+"#,
+    );
+    let home = root.join("home");
+    let temp = root.join("tmp");
+    let env = InvocationEnv::from_parts(
+        [
+            ("PATH", "bin".into()),
+            ("HOME", home.as_os_str().to_owned()),
+            ("XDG_CACHE_HOME", root.join("cache").into_os_string()),
+            ("TMPDIR", temp.as_os_str().to_owned()),
+        ],
+        Some(root.clone()),
+        Some(home),
+        temp,
+    );
+    let compiler = CcCompiler::new().with_invocation_env(&env);
+    let argv = s(&[
+        "fake-cc", "-c", "unit.c", "-I", "first", "-I", "inc", "-o", "unit.o",
+    ]);
+    let parsed = compiler.parse(&argv).unwrap();
+    let cache = FileHashCache::open(&root.join("cache/index.db")).unwrap();
+    let new_hasher =
+        || crate::cache_key::FileHasher::from_cache_for(FileHashCache::Borrowed(cache.db()), &env);
+    let normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let maps = cc_prefix_maps(&parsed, &[]);
+    let fingerprints = |header: &Path| {
+        let inputs = [source.clone(), header.to_path_buf()];
+        let mapped = inputs
+            .iter()
+            .map(|path| (cc_mapped_path(path, &maps), path.clone()))
+            .collect::<Vec<_>>();
+        new_hasher()
+            .cc_preprocess_fingerprints(&mapped, &cc_prefix_maps_key(&maps), &|path| {
+                cc_mapped_content_hash(path, &maps)
+            })
+            .unwrap()
+    };
+    let key = |discovery| -> Result<String> {
+        match compiler.cache_key_with(
+            &parsed,
+            &KeyCtx {
+                invocation_env: &env,
+                file_hasher: &new_hasher(),
+                path_normalizer: &normalizer,
+                cache_dir: &root.join("cache"),
+                key_salt: None,
+                key_env_vars: &[],
+                extra_inputs_digest: None,
+                build_script_inputs_digest: None,
+            },
+            discovery,
+        )? {
+            CcKeyOutcome::Key(key) => Ok(key),
+            CcKeyOutcome::Deferred(_) => panic!("a recorded read set must produce a key"),
+        }
+    };
+    crate::test_support::settle_writes(&[root.as_path()]);
+    let expansion = key(CcKeyDiscovery::Expansion).unwrap();
+    let captured = key(CcKeyDiscovery::Captured(CcCapturedInputs {
+        fingerprints: fingerprints(&root.join("inc/header.h")),
+        path_bound: true,
+        inputs_changed: false,
+    }))
+    .unwrap();
+    assert_ne!(
+        captured, expansion,
+        "the fixture must make the path-bound bit change the key"
+    );
+    compiler.commit_preprocess_memo(&new_hasher());
+    // A header in the earlier search directory moves the include to another
+    // file. The memo is rejected for its changed resolution, not for a pasted
+    // probe, and the expansion fallback must keep the path-bound bit.
+    fs::write(root.join("first/header.h"), header).unwrap();
+    crate::test_support::settle_writes(&[root.as_path()]);
+    let fallback = key(CcKeyDiscovery::Deferrable).unwrap();
+    assert!(
+        compiler.include_dir_names_still_match(&parsed),
+        "a rejected path-bound memo must keep store revalidation holding"
+    );
+    let expected = key(CcKeyDiscovery::Captured(CcCapturedInputs {
+        fingerprints: fingerprints(&root.join("first/header.h")),
+        path_bound: true,
+        inputs_changed: false,
+    }))
+    .unwrap();
+    assert_eq!(
+        fallback, expected,
+        "a rejected path-bound memo must keep its checkout roots on the expansion path"
+    );
 }
 
 /// The paste fallback key watches every include probe directory from before

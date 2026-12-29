@@ -12430,7 +12430,7 @@ impl CcCompiler {
         // The read set comes back with the expansion, from the memo when it
         // answers and from the dependency capture otherwise. It is what makes
         // the shadowing resolution below possible.
-        let mut expansion_hash: Option<String> = None;
+        let mut expansion_hash: Option<(String, bool)> = None;
         let (mut pp_hash, read_inputs) = if let CcKeyDiscovery::Captured(captured) = discovery {
             // The compile already ran and this is what it read: the digest
             // of that read set stands where the expansion hash would, and
@@ -12503,7 +12503,11 @@ impl CcCompiler {
             self.destinations.replace(Some(destinations()?));
             let preprocessed =
                 preprocess_hash(parsed, &prefix_maps, ctx.file_hasher, memo_key.is_some())?;
-            self.key_path_bound.set(preprocessed.path_bound);
+            // A rejected memo may still describe a path-bound object. The
+            // expansion does not spell the checkout root, so keep the bit or
+            // the expansion key diverges from the compile-first one.
+            let path_bound = preprocessed.path_bound || memo_path_bound;
+            self.key_path_bound.set(path_bound);
             let read_inputs = preprocessed.fingerprints.as_ref().map(|inputs| {
                 inputs
                     .iter()
@@ -12518,13 +12522,13 @@ impl CcCompiler {
                 Some(fingerprints) => cc_direct_inputs_digest(fingerprints),
                 None => preprocessed.hash.clone(),
             };
-            expansion_hash = Some(preprocessed.hash.clone());
+            expansion_hash = Some((preprocessed.hash.clone(), preprocessed.path_bound));
             if let (Some(memo_key), Some(fingerprints)) = (memo_key, preprocessed.fingerprints) {
                 self.pending_preprocess_memo
                     .borrow_mut()
                     .replace(PendingCcPreprocessMemo {
                         memo_key,
-                        preprocessed_hash: cc_memo_hash(&hash, preprocessed.path_bound),
+                        preprocessed_hash: cc_memo_hash(&hash, path_bound),
                         fingerprints,
                         prefix_maps: prefix_maps.clone(),
                         captured: false,
@@ -12640,7 +12644,9 @@ impl CcCompiler {
                     CcProbeWatch::unavailable("cc: paste fallback key has no probe watcher")
                 });
             let (fallback_expansion, expansion_path_bound) = match expansion_hash {
-                Some(hash) => (hash, self.key_path_bound.get()),
+                // The raw expansion bit, without the rejected memo's bit:
+                // store revalidation compares it against a fresh expansion.
+                Some((hash, path_bound)) => (hash, path_bound),
                 None => {
                     let expansion = preprocess_hash(parsed, &prefix_maps, ctx.file_hasher, true)?;
                     let same_read_set = expansion
@@ -12704,12 +12710,6 @@ impl CcCompiler {
                 watch.hold(),
                 "cc: an include probe directory changed before the paste fallback key"
             );
-            // The expansion does not spell checkout roots, but the object of
-            // a path-bound compile does; keep the bit the rejected memo
-            // carried so this key matches the compile-first one.
-            if memo_path_bound {
-                self.key_path_bound.set(true);
-            }
             pp_hash = cc_paste_fallback_digest(&read_digest, &fallback_expansion);
             if let Some(pending) = self.pending_preprocess_memo.borrow_mut().as_mut() {
                 pending.preprocessed_hash = cc_memo_hash(&read_digest, self.key_path_bound.get());
