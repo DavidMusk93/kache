@@ -2402,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "kache"
-version = "2.6.0-cf.8"
+version = "2.6.0-cf.9"
 dependencies = [
  "anyhow",
  "assert_cmd",
