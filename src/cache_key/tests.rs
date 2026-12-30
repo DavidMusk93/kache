@@ -18413,6 +18413,45 @@ fn header_scans_share_content_and_warm_memos_do_not_reread_small_headers() {
 }
 
 #[test]
+fn paste_fallback_memo_hash_requires_two_valid_digests() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("idx.sqlite");
+    let header = dir.path().join("header.h");
+    std::fs::write(&header, "#define X 1\n").unwrap();
+    let first = FileHasher::persistent(&db);
+    let mut inputs = first
+        .cc_preprocess_fingerprints(
+            &[(header.to_string_lossy().into_owned(), header.clone())],
+            "",
+            &no_mapping,
+        )
+        .unwrap();
+    for input in &mut inputs {
+        input.observed_ns = input.fingerprint.mtime_ns.max(input.fingerprint.ctime_ns)
+            + kache_store::file_hash::HASH_SETTLE_NS;
+    }
+    let good = "a".repeat(64);
+    let valid = "b".repeat(64);
+    let cases = [
+        (format!("pf:{good}@{valid}"), Some(true)),
+        (format!("pf:pb:{good}@{valid}"), Some(true)),
+        (format!("pf:{good}"), None),
+        (format!("pf:{good}@{valid}@{valid}"), None),
+        (format!("pf:pb:{good}"), None),
+    ];
+    for (index, (hash, expected)) in cases.iter().enumerate() {
+        let memo = format!("paste-{index}");
+        first.cc_preprocess_memo_record_if_unchanged(memo.as_str(), hash, &inputs, &no_mapping);
+        let hit = FileHasher::persistent(&db).cc_preprocess_memo_lookup_derived(
+            memo.as_str(),
+            no_remap,
+            &no_mapping,
+        );
+        assert_eq!(hit.map(|hit| hit.paste_fallback), *expected, "hash {hash}");
+    }
+}
+
+#[test]
 fn header_scans_keep_the_key_snapshot_and_the_write_guard_detects_a_later_save() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("idx.sqlite");

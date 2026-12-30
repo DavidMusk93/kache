@@ -9288,6 +9288,9 @@ pub(crate) struct CcMemoHit {
     pub(crate) inputs: Vec<PathBuf>,
     pub(crate) shadowing: Option<String>,
     pub(crate) lookups: Option<Vec<u8>>,
+    /// The hash part is a pasted-probe fallback digest validated against a
+    /// probe directory listing rather than an include proof.
+    pub(crate) paste_fallback: bool,
 }
 
 /// Thin abstraction over file hashing.
@@ -10121,16 +10124,22 @@ impl<'db> FileHasher<'db> {
                 return None;
             }
         };
-        // A `pb:` prefix marks a path-bound read set; the digest follows.
-        let digest = record
-            .preprocessed_hash
-            .strip_prefix("pb:")
-            .unwrap_or(&record.preprocessed_hash);
+        // A `pf:` prefix marks a pasted-probe fallback memo whose digest is
+        // validated by the compiler against its probe directories; `pb:`
+        // marks a path-bound read set. Validate the digest parts only.
+        let (paste_fallback, digest) = match record.preprocessed_hash.strip_prefix("pf:") {
+            Some(digest) => (true, digest),
+            None => (false, record.preprocessed_hash.as_str()),
+        };
+        let digest = digest.strip_prefix("pb:").unwrap_or(digest);
         // New C memos append the include-resolution digest after `@`.
-        // Older callers still store a single digest. Validate both parts;
-        // the compiler checks the resolution before trusting the read set.
-        if digest.split('@').count() > 2
-            || !digest.split('@').all(|part| {
+        // Older callers still store a single digest. A paste fallback memo
+        // always carries its validation digest. Validate the parts; the
+        // compiler checks the resolution before trusting the read set.
+        let parts: Vec<&str> = digest.split('@').collect();
+        if (paste_fallback && parts.len() != 2)
+            || parts.len() > 2
+            || !parts.iter().all(|part| {
                 part.len() == 64
                     && part
                         .bytes()
@@ -10258,6 +10267,7 @@ impl<'db> FileHasher<'db> {
             inputs: satisfied,
             shadowing: record.shadowing,
             lookups: record.lookups,
+            paste_fallback,
         })
     }
 

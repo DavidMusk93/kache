@@ -2551,10 +2551,15 @@ impl std::error::Error for CcHiddenInput {}
 /// conservative extra input.
 #[derive(Debug)]
 pub(crate) struct CcHeaderProbePasteUnresolved {
-    /// Literal header probe operands the scan saw before it stopped. Their
+    /// Literal header probe operands the scan saw before it stopped, with
+    /// whether a quoted lookup also searches beside the includer. Their
     /// absolute parent directories can answer a probe the walked digest does
     /// not cover, so the fallback watches them too.
-    literal_probes: Vec<PathBuf>,
+    literal_probes: Vec<(PathBuf, bool)>,
+    /// A conditional constructor can be followed by a non-literal operand the
+    /// scanner cannot locate. Reusing a probe-directory memo would then miss a
+    /// target outside every watched directory, so the fallback stays on `-E`.
+    unknown_probe_operand: bool,
 }
 
 impl std::fmt::Display for CcHeaderProbePasteUnresolved {
@@ -6825,13 +6830,19 @@ fn cc_derive_shadowing(
     };
     let aliases = cc_header_probe_aliases(all_scans());
     let macro_uses = cc_macro_uses_in_order(&scans, &argument_scan, &reached);
-    if !cc_header_probe_pastes_are_resolved(all_scans(), &macro_uses, &aliases)? {
+    if let Some(unknown_probe_operand) =
+        cc_header_probe_pastes_are_resolved(all_scans(), &macro_uses, &aliases)?
+    {
         let literal_probes = all_scans()
             .flat_map(|scan| scan.uses.iter())
             .filter_map(|(_, probe)| probe.as_ref())
-            .map(|probe| probe.name.clone())
+            .map(|probe| (probe.name.clone(), probe.quoted))
             .collect();
-        return Err(CcHeaderProbePasteUnresolved { literal_probes }.into());
+        return Err(CcHeaderProbePasteUnresolved {
+            literal_probes,
+            unknown_probe_operand,
+        }
+        .into());
     }
     drop(trace_pastes);
     let arguments = cc_resolve_header_probes(&argument_scan, &aliases)
@@ -7043,7 +7054,8 @@ type CcParsedScans = CcShared<String, CcParsedScan>;
 /// 9: include operands and the includes the search order can redirect.
 /// 10: `#include_next` operands are kept apart from `__has_include_next`.
 /// 11: operands with a `..` component, and whether an operand is computed.
-const CC_HEADER_SCAN_VERSION: i64 = 11;
+/// 12: conditionals with a non-literal operand after a probe-alias paste.
+const CC_HEADER_SCAN_VERSION: i64 = 12;
 const CC_PARSED_SCANS_WEIGHT: usize = 64 << 20;
 static CC_PARSED_SCANS: std::sync::LazyLock<std::sync::Mutex<CcParsedScans>> =
     std::sync::LazyLock::new(Default::default);
@@ -7164,6 +7176,7 @@ fn cc_stored_header_scan(
         aliases: &scan.aliases,
         uses: &scan.uses,
         conditionals: &scan.conditionals,
+        unknown_conditional_probes: &scan.unknown_conditional_probes,
         pastes: &scan.pastes,
         paste_forwarders: &scan.paste_forwarders,
         includes: &scan.includes,
@@ -7206,6 +7219,7 @@ struct CcHeaderProbeScanCore<'a> {
     aliases: &'a [(String, String)],
     uses: &'a [(String, Option<CcHeaderProbe>)],
     conditionals: &'a [CcHeaderMacroUse],
+    unknown_conditional_probes: &'a [String],
     pastes: &'a [(String, String)],
     paste_forwarders: &'a [CcHeaderPasteForwarder],
     includes: &'a [(String, bool)],
@@ -7271,6 +7285,10 @@ struct CcHeaderProbeScan {
     #[serde(default)]
     macro_uses: Vec<(String, Vec<String>, Vec<CcHeaderMacroUse>)>,
     conditionals: Vec<CcHeaderMacroUse>,
+    /// Conditionals where a macro invocation that can construct a probe alias
+    /// is followed by a non-literal operand the scanner cannot locate.
+    #[serde(default)]
+    unknown_conditional_probes: Vec<String>,
     pastes: Vec<(String, String)>,
     paste_forwarders: Vec<CcHeaderPasteForwarder>,
     /// Literal `#include`/`#import` operands: the name and whether a lookup
@@ -7355,7 +7373,7 @@ fn cc_header_probe_pastes_are_resolved<'a>(
     scans: impl Iterator<Item = &'a CcHeaderProbeScan>,
     macro_uses: &[CcMacroDefinition<'a>],
     aliases: &HashSet<String>,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     let scans = scans.collect::<Vec<_>>();
     let mut definitions = std::collections::HashMap::<&str, usize>::new();
     let mut forwarders = std::collections::HashMap::<&str, Vec<&CcHeaderPasteForwarder>>::new();
@@ -7447,22 +7465,30 @@ fn cc_header_probe_pastes_are_resolved<'a>(
             }
         }
     }
-    for used in scans.iter().flat_map(|scan| &scan.conditionals) {
-        if constructors.contains(used.name.as_str())
-            && cc_paste_use_can_name_probe(
-                used,
-                &[],
-                &definitions,
-                &forwarders,
-                aliases,
-                &forwarding,
-                &mut visiting,
-            )?
-        {
-            return Ok(false);
+    let mut unresolved = false;
+    let mut unknown_probe_operand = false;
+    for scan in &scans {
+        for used in &scan.conditionals {
+            if constructors.contains(used.name.as_str())
+                && cc_paste_use_can_name_probe(
+                    used,
+                    &[],
+                    &definitions,
+                    &forwarders,
+                    aliases,
+                    &forwarding,
+                    &mut visiting,
+                )?
+            {
+                unresolved = true;
+                unknown_probe_operand |= scan
+                    .unknown_conditional_probes
+                    .iter()
+                    .any(|name| name == &used.name);
+            }
         }
     }
-    Ok(true)
+    Ok(unresolved.then_some(unknown_probe_operand))
 }
 
 /// One macro definition: its name, formals, and the uses in its body.
@@ -7815,6 +7841,7 @@ fn cc_header_probes(text: &[u8]) -> Option<Vec<CcHeaderProbe>> {
     let macro_uses = cc_inline_macro_uses(std::iter::once(&scan));
     cc_header_probe_pastes_are_resolved(std::iter::once(&scan), &macro_uses, &aliases)
         .ok()?
+        .is_none()
         .then(|| cc_resolve_header_probes(&scan, &aliases))?
 }
 
@@ -8048,13 +8075,23 @@ fn cc_scan_header_probe_line(
             scan.conditionals.push(cc_header_macro_use(&tokens, index));
         }
         if conditional || definition || matches!(*word, b"__has_include" | b"__has_include_next") {
-            scan.uses.push((
-                String::from_utf8_lossy(word).into_owned(),
+            let name = String::from_utf8_lossy(word).into_owned();
+            let mut unknown_probe_operand = false;
+            let probe = cc_literal_header_probe(text, spans[index].end)
+                .or_else(|| {
+                    let (probe, unknown) = cc_conditional_macro_probe(text, spans, &tokens, index)?;
+                    if conditional {
+                        unknown_probe_operand = unknown;
+                    }
+                    probe
+                })
                 // A quoted probe in a macro searches beside its expansion
                 // site, which this definition scan cannot locate.
-                cc_literal_header_probe(text, spans[index].end)
-                    .filter(|probe| !definition || !probe.quoted),
-            ));
+                .filter(|probe| !definition || !probe.quoted);
+            if unknown_probe_operand {
+                scan.unknown_conditional_probes.push(name.clone());
+            }
+            scan.uses.push((name, probe));
         }
     }
     Some(())
@@ -8160,6 +8197,41 @@ fn cc_header_macro_use(tokens: &[&[u8]], index: usize) -> CcHeaderMacroUse {
         argument.push(String::from_utf8_lossy(token).into_owned());
     }
     used
+}
+
+/// A probe operand that follows a macro invocation whose expansion may name
+/// the probe alias, such as `CAT(H, AS)("optional.h")`. `None` when the
+/// invocation is not followed by a literal operand.
+fn cc_conditional_macro_probe(
+    text: &[u8],
+    spans: &[std::ops::Range<usize>],
+    tokens: &[&[u8]],
+    index: usize,
+) -> Option<(Option<CcHeaderProbe>, bool)> {
+    if tokens.get(index + 1) != Some(&b"(".as_slice()) {
+        return None;
+    }
+    let mut cursor = index + 1;
+    let mut depth = 0usize;
+    while let Some(token) = tokens.get(cursor) {
+        if *token == b"(".as_slice() {
+            depth += 1;
+        } else if *token == b")".as_slice() {
+            depth -= 1;
+            if depth == 0 {
+                // Only a probe operand follows the invocation; anything else
+                // is an ordinary macro use such as a type trait.
+                if tokens.get(cursor + 1) != Some(&b"(".as_slice()) {
+                    return None;
+                }
+                let probe = cc_literal_header_probe(text, spans[cursor].end);
+                let unknown = probe.is_none();
+                return Some((probe, unknown));
+            }
+        }
+        cursor += 1;
+    }
+    None
 }
 
 fn cc_literal_header_probe(text: &[u8], word_end: usize) -> Option<CcHeaderProbe> {
@@ -9444,6 +9516,10 @@ impl CcCapturedInputs {
 /// key that uses it folds the reading checkout's roots as well.
 const CC_MEMO_PATH_BOUND_PREFIX: &str = "pb:";
 
+/// Memo hash prefix for a pasted-probe fallback digest validated against the
+/// read-set fingerprints and the probe directory listing.
+const CC_MEMO_PASTE_FALLBACK_PREFIX: &str = "pf:";
+
 /// Whether the memo identity of this invocation is spelled entirely in
 /// mapped or system paths. If a checkout root reaches the identity raw, a
 /// record for the same unit may exist under another checkout's spelling, and
@@ -9547,6 +9623,315 @@ fn cc_paste_fallback_digest(read_digest: &str, expansion_hash: &str) -> String {
     fold_cc_memo_field(&mut hasher, b"read_set", read_digest.as_bytes());
     fold_cc_memo_field(&mut hasher, b"expansion", expansion_hash.as_bytes());
     hasher.finalize().to_hex().to_string()
+}
+
+/// Directories a pasted header probe can consult: the include/probe trees
+/// watched in full plus read-input and literal-probe parents watched at depth 0.
+/// Extra parents already covered by a deep tree are omitted: the deep watch
+/// and digest already include every nested path below them.
+struct CcPasteProbeDirs {
+    deep: Vec<PathBuf>,
+    extra: Vec<PathBuf>,
+}
+
+fn cc_paste_probe_dirs(
+    parsed: &CcArgs,
+    driver_dirs: &[PathBuf],
+    read_inputs: Option<&[PathBuf]>,
+    literal_probes: &[(PathBuf, bool)],
+) -> Result<CcPasteProbeDirs> {
+    let cwd = parsed
+        .invocation_env
+        .cwd()
+        .context("cc invocation has no working directory")?;
+    let cwd = cc_lexical_normalize(cwd);
+    let deep = cc_probe_dirs(parsed, driver_dirs)?;
+    let mut probe_bases: HashSet<PathBuf> = deep.iter().cloned().collect();
+    let mut extra = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_extra = |path: &Path| {
+        let path = cc_lexical_normalize(path);
+        if deep
+            .iter()
+            .any(|deep| path == *deep || path.starts_with(deep))
+        {
+            return;
+        }
+        if seen.insert(path.clone()) {
+            extra.push(path);
+        }
+    };
+    let mut cwd_read_input = false;
+    if let Some(inputs) = read_inputs {
+        for input in inputs {
+            if let Some(parent) = absolutize_path(&cwd, input).parent() {
+                let parent = cc_lexical_normalize(parent);
+                if parent == cwd {
+                    // The build root holds parallel outputs, so it is only a
+                    // probe base when a literal probe actually needs it.
+                    cwd_read_input = true;
+                    continue;
+                }
+                probe_bases.insert(parent.clone());
+                push_extra(&parent);
+            }
+        }
+    }
+    if cwd_read_input {
+        probe_bases.insert(cwd.clone());
+    }
+    for (probe, quoted) in literal_probes {
+        if probe.is_absolute() {
+            if let Some(parent) = probe.parent() {
+                push_extra(parent);
+            }
+        } else if *quoted {
+            for base in &probe_bases {
+                if let Some(parent) = base.join(probe).parent() {
+                    push_extra(parent);
+                }
+            }
+        } else {
+            for base in &deep {
+                if let Some(parent) = base.join(probe).parent() {
+                    push_extra(parent);
+                }
+            }
+        }
+    }
+    extra.sort();
+    Ok(CcPasteProbeDirs { deep, extra })
+}
+
+fn cc_paste_validation_digest(
+    include_dir_digest: &str,
+    probe_dirs_digest: &str,
+    prefix_maps: &[CcPrefixMap],
+    path_bound: bool,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"kache.cc.paste-fallback-validation.v3\0");
+    fold_cc_memo_field(&mut hasher, b"include_dirs", include_dir_digest.as_bytes());
+    fold_cc_memo_field(&mut hasher, b"probe_dirs", probe_dirs_digest.as_bytes());
+    if path_bound {
+        let roots = cc_path_bound_roots(prefix_maps);
+        cc_fold_path_bound_roots(&mut hasher, &roots);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn cc_paste_probe_ignore(parsed: &CcArgs, cache_dir: &Path) -> CcProbeIgnore {
+    let mut ignore = CcProbeIgnore::new(parsed);
+    if let Ok(memo_dir) = crate::config::probe_memo_dir_for(&parsed.invocation_env) {
+        ignore.add_tree(&memo_dir);
+    }
+    ignore.add_tree(&crate::config::default_cache_dir_for(
+        &parsed.invocation_env,
+    ));
+    ignore.add_tree(cache_dir);
+    ignore
+}
+
+/// Digest the names, types and symlink targets below every probe directory.
+/// The read-set fingerprints cover included header contents; this covers the
+/// probe targets that could appear or vanish without being read. Compiler
+/// outputs, cache and temporary trees are ignored the way the probe watcher
+/// ignores them, so their churn cannot invalidate a memo. Deep probe trees
+/// are walked recursively; extra parents are listed at depth 0 only, matching
+/// the watcher and keeping an ancestor parent such as `/` from replacing the
+/// include trees.
+fn cc_paste_probe_digest(
+    prefix_maps: &[CcPrefixMap],
+    dirs: &CcPasteProbeDirs,
+    ignore: &CcProbeIgnore,
+) -> Result<String> {
+    let mut deep: Vec<PathBuf> = dirs.deep.clone();
+    deep.sort();
+    deep.dedup();
+    let mut selected: Vec<PathBuf> = Vec::new();
+    for dir in deep {
+        if selected
+            .iter()
+            .any(|parent| dir != *parent && dir.starts_with(parent))
+        {
+            continue;
+        }
+        selected.push(dir);
+    }
+    let mut extra: Vec<PathBuf> = dirs.extra.clone();
+    extra.sort();
+    extra.dedup();
+    extra.retain(|dir| {
+        !selected
+            .iter()
+            .any(|deep| dir == deep || dir.starts_with(deep))
+    });
+    let mut keyed: Vec<(String, PathBuf, usize)> = selected
+        .into_iter()
+        .map(|dir| (cc_mapped_path(&dir, prefix_maps), dir, usize::MAX))
+        .chain(
+            extra
+                .into_iter()
+                .map(|dir| (cc_mapped_path(&dir, prefix_maps), dir, 0usize)),
+        )
+        .collect();
+    keyed.sort();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"kache.cc.paste-probe-dirs.v3\n");
+    let mut entries = 0usize;
+    let mut visited = HashSet::new();
+    for (mapped, dir, depth) in keyed {
+        hasher.update(b"dir\n");
+        hasher.update(mapped.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(&(depth as u64).to_le_bytes());
+        match fs::metadata(&dir) {
+            Ok(metadata) if metadata.is_dir() => {
+                cc_hash_probe_dir(
+                    &dir,
+                    Path::new(""),
+                    prefix_maps,
+                    ignore,
+                    depth,
+                    &mut visited,
+                    &mut hasher,
+                    &mut entries,
+                )?;
+            }
+            Ok(_) => {
+                hasher.update(b"nondir\n");
+            }
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                hasher.update(b"missing\n");
+            }
+            Err(error) => {
+                anyhow::bail!("cc probe dir {} is unreadable ({error})", dir.display())
+            }
+        }
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+const CC_PASTE_PROBE_WALK_CAP: usize = 1_000_000;
+
+#[allow(clippy::too_many_arguments)]
+fn cc_hash_probe_dir(
+    dir: &Path,
+    rel: &Path,
+    prefix_maps: &[CcPrefixMap],
+    ignore: &CcProbeIgnore,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    hasher: &mut blake3::Hasher,
+    entries: &mut usize,
+) -> Result<()> {
+    let read = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
+    let mut items: Vec<(OsString, PathBuf, fs::FileType)> = Vec::new();
+    for entry in read {
+        let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("stat {}", entry.path().display()))?;
+        let path = entry.path();
+        if ignore.ignored(&path, dir) {
+            continue;
+        }
+        if file_type.is_symlink()
+            && let Ok(metadata) = fs::metadata(&path)
+            && metadata.is_dir()
+            && let Ok(target) = fs::canonicalize(&path)
+            && ignore.ignored(&target, dir)
+        {
+            continue;
+        }
+        items.push((entry.file_name(), path, file_type));
+    }
+    items.sort_by(|left, right| left.0.as_encoded_bytes().cmp(right.0.as_encoded_bytes()));
+    for (name, path, file_type) in items {
+        *entries += 1;
+        if *entries > CC_PASTE_PROBE_WALK_CAP {
+            anyhow::bail!("cc probe directory walk exceeded {CC_PASTE_PROBE_WALK_CAP} entries");
+        }
+        let child = rel.join(&name);
+        hasher.update(b"e\n");
+        hasher.update(child.as_os_str().as_encoded_bytes());
+        hasher.update(b"\0");
+        if file_type.is_dir() {
+            hasher.update(b"d\n");
+            if depth > 0 {
+                cc_hash_probe_dir(
+                    &path,
+                    &child,
+                    prefix_maps,
+                    ignore,
+                    depth.saturating_sub(1),
+                    visited,
+                    hasher,
+                    entries,
+                )?;
+            }
+        } else if file_type.is_symlink() {
+            hasher.update(b"l\n");
+            let target = fs::read_link(&path)
+                .with_context(|| format!("reading symlink {}", path.display()))?;
+            let raw = target.as_os_str().as_encoded_bytes();
+            if target.is_absolute() {
+                hasher.update(&apply_cc_prefix_maps_to_bytes(raw.to_vec(), prefix_maps));
+            } else {
+                hasher.update(raw);
+            }
+            hasher.update(b"\0");
+            match fs::metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => {
+                    hasher.update(b"live-dir\n");
+                    if depth > 0 {
+                        let canonical = fs::canonicalize(&path).with_context(|| {
+                            format!("resolving symlink directory {}", path.display())
+                        })?;
+                        if visited.insert(canonical.clone()) {
+                            cc_hash_probe_dir(
+                                &path,
+                                &child,
+                                prefix_maps,
+                                ignore,
+                                depth.saturating_sub(1),
+                                visited,
+                                hasher,
+                                entries,
+                            )?;
+                            visited.remove(&canonical);
+                        } else {
+                            hasher.update(b"cycle\n");
+                        }
+                    }
+                }
+                Ok(metadata) if metadata.is_file() => {
+                    hasher.update(b"live-file\n");
+                }
+                Ok(_) => {
+                    hasher.update(b"live-other\n");
+                }
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                {
+                    hasher.update(b"dangling\n");
+                }
+                Err(error) => {
+                    anyhow::bail!(
+                        "cc probe symlink {} is unreadable ({error})",
+                        path.display()
+                    )
+                }
+            }
+        } else if file_type.is_file() {
+            hasher.update(b"f\n");
+        } else {
+            hasher.update(b"o\n");
+        }
+    }
+    Ok(())
 }
 
 /// The memo's hash column for a read-set digest, flagged when path-bound.
@@ -9894,13 +10279,23 @@ struct PendingIncludeDirDigest {
 /// because system and probe targets are not in that digest.
 struct PendingPasteFallback {
     prefix_maps: Vec<CcPrefixMap>,
-    read_digest: String,
-    expansion_hash: String,
-    expansion_path_bound: bool,
+    fallback_digest: String,
+    /// The expansion's path-bound bit when the key was computed from a fresh
+    /// expansion; a memo hit has no fresh expansion to compare.
+    expansion_path_bound: Option<bool>,
     /// Watches the probe directories from before the expansion through store
     /// revalidation, so a probe target that appears or disappears while the
     /// compile runs refuses the entry.
     watch: RefCell<CcProbeWatch>,
+}
+
+/// A pasted-probe fallback memo accepted on its validation digest. The watch
+/// stays armed for store revalidation if the artifact lookup misses and the
+/// compile runs after the memo hit.
+struct PasteMemoAccept {
+    walked_digest: String,
+    fallback_digest: String,
+    watch: CcProbeWatch,
 }
 
 /// Maximum number of directories one probe watcher registers. Reaching it
@@ -11423,13 +11818,17 @@ impl CcCompiler {
         if !paste.watch.borrow_mut().hold() {
             return false;
         }
-        let read_digest = expansion
+        let Some(read_digest) = expansion
             .fingerprints
             .as_deref()
-            .map(cc_direct_inputs_digest);
-        read_digest.as_deref() == Some(paste.read_digest.as_str())
-            && expansion.hash == paste.expansion_hash
-            && expansion.path_bound == paste.expansion_path_bound
+            .map(cc_direct_inputs_digest)
+        else {
+            return false;
+        };
+        paste
+            .expansion_path_bound
+            .is_none_or(|expected| expansion.path_bound == expected)
+            && cc_paste_fallback_digest(&read_digest, &expansion.hash) == paste.fallback_digest
             && digest_cc_walked_resolution(parsed, pending.order.as_ref())
                 .is_ok_and(|now| now == pending.digest)
     }
@@ -12359,6 +12758,7 @@ impl CcCompiler {
         // produces; the expansion path must keep it or the two paths key the
         // same compile differently and never meet.
         let mut memo_path_bound = false;
+        let mut paste_memo_accepted: Option<PasteMemoAccept> = None;
         let memo_hit = if matches!(&discovery, CcKeyDiscovery::Captured(_)) {
             None
         } else {
@@ -12373,8 +12773,17 @@ impl CcCompiler {
         };
         let memo_hit = memo_hit
             .map(|hit| -> Result<_> {
-                let (memo_hash, inputs) = (hit.preprocessed_hash, hit.inputs);
-                memo_path_bound = cc_memo_hash_parts(&memo_hash).1;
+                let crate::cache_key::CcMemoHit {
+                    preprocessed_hash: memo_hash,
+                    inputs,
+                    shadowing,
+                    lookups,
+                    paste_fallback,
+                } = hit;
+                let hash_without_pf = memo_hash
+                    .strip_prefix(CC_MEMO_PASTE_FALLBACK_PREFIX)
+                    .unwrap_or(&memo_hash);
+                memo_path_bound = cc_memo_hash_parts(hash_without_pf).1;
                 let refused = |why: &str| {
                     tracing::debug!(
                         memo = %memo_hash,
@@ -12382,9 +12791,118 @@ impl CcCompiler {
                         cc_trace_name(parsed)
                     );
                 };
-                let proof = hit
-                    .lookups
-                    .and_then(|proof| lookups::Proof::decode(&proof).ok());
+                if paste_fallback {
+                    let Some((prefixed_hash, expected_validation)) = memo_hash.split_once('@')
+                    else {
+                        refused("its paste fallback memo has no validation digest");
+                        return Ok(None);
+                    };
+                    let Some(hash) = prefixed_hash.strip_prefix(CC_MEMO_PASTE_FALLBACK_PREFIX)
+                    else {
+                        refused("its paste fallback memo prefix is invalid");
+                        return Ok(None);
+                    };
+                    let trace_names = crate::phase_trace::phase("cc_shadow_names");
+                    let (literal_probes, unknown_probe_operand) = match cc_shadowing_names_reusing(
+                        key_parsed,
+                        &driver_dirs,
+                        &inputs,
+                        ctx.file_hasher,
+                        shadowing.as_deref(),
+                    ) {
+                        Ok(_) => {
+                            refused("a pasted header probe now has a shadowing proof");
+                            return Ok(None);
+                        }
+                        Err(error) if !native_msvc && cc_header_probe_paste_unresolved(&error) => {
+                            error
+                                .downcast_ref::<CcHeaderProbePasteUnresolved>()
+                                .map(|unresolved| {
+                                    (
+                                        unresolved.literal_probes.clone(),
+                                        unresolved.unknown_probe_operand,
+                                    )
+                                })
+                                .unwrap_or_default()
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    drop(trace_names);
+                    if unknown_probe_operand {
+                        refused("a pasted header probe has an operand the scan cannot locate");
+                        return Ok(None);
+                    }
+                    let trace_walked = crate::phase_trace::phase("cc_paste_walked");
+                    let walked_digest = digest_cc_walked_resolution(parsed, order.as_ref())?;
+                    drop(trace_walked);
+                    let trace_dirs = crate::phase_trace::phase("cc_paste_dirs");
+                    let paste_dirs =
+                        cc_paste_probe_dirs(parsed, &driver_dirs, Some(&inputs), &literal_probes)?;
+                    drop(trace_dirs);
+                    let trace_watch = crate::phase_trace::phase("cc_paste_watch");
+                    let mut slot = self.paste_probe_watch.borrow_mut();
+                    let mut watch = slot.take().unwrap_or_else(|| {
+                        CcProbeWatch::unavailable("cc: paste fallback memo has no probe watcher")
+                    });
+                    let deep: Vec<(PathBuf, usize)> = paste_dirs
+                        .deep
+                        .iter()
+                        .map(|dir| (dir.clone(), usize::MAX))
+                        .collect();
+                    let extra: Vec<(PathBuf, usize)> = paste_dirs
+                        .extra
+                        .iter()
+                        .map(|dir| (dir.clone(), 0))
+                        .collect();
+                    watch.add_dirs(&deep, false);
+                    watch.add_dirs(&extra, true);
+                    if !watch.hold() {
+                        drop(trace_watch);
+                        *slot = Some(watch);
+                        drop(slot);
+                        refused("an include probe directory changed before the memo hit");
+                        return Ok(None);
+                    }
+                    drop(trace_watch);
+                    let trace_digest = crate::phase_trace::phase("cc_paste_digest");
+                    let ignore = cc_paste_probe_ignore(parsed, ctx.cache_dir);
+                    let probe_digest =
+                        match cc_paste_probe_digest(&prefix_maps, &paste_dirs, &ignore) {
+                            Ok(digest) => digest,
+                            Err(error) => {
+                                tracing::debug!(
+                                    "cc: paste fallback probe digest unavailable: {error:#}"
+                                );
+                                drop(trace_digest);
+                                *slot = Some(watch);
+                                drop(slot);
+                                refused("its probe directories could not be digested");
+                                return Ok(None);
+                            }
+                        };
+                    drop(trace_digest);
+                    let validation_digest = cc_paste_validation_digest(
+                        &walked_digest,
+                        &probe_digest,
+                        &prefix_maps,
+                        memo_path_bound,
+                    );
+                    if validation_digest != expected_validation {
+                        *slot = Some(watch);
+                        drop(slot);
+                        refused("a probe target or include directory changed");
+                        return Ok(None);
+                    }
+                    drop(slot);
+                    let (fallback_digest, _) = cc_memo_hash_parts(hash);
+                    paste_memo_accepted = Some(PasteMemoAccept {
+                        walked_digest,
+                        fallback_digest: fallback_digest.to_string(),
+                        watch,
+                    });
+                    return Ok(Some((hash.to_string(), inputs)));
+                }
+                let proof = lookups.and_then(|proof| lookups::Proof::decode(&proof).ok());
                 let (Some((hash, expected_resolution)), Some(proof)) =
                     (memo_hash.split_once('@'), proof)
                 else {
@@ -12401,7 +12919,7 @@ impl CcCompiler {
                     &driver_dirs,
                     &inputs,
                     ctx.file_hasher,
-                    hit.shadowing.as_deref(),
+                    shadowing.as_deref(),
                 ) {
                     Ok(names) => names,
                     Err(error) if !native_msvc && cc_header_probe_paste_unresolved(&error) => {
@@ -12598,12 +13116,23 @@ impl CcCompiler {
         // walk has always done.
         let trace_shadowing = crate::phase_trace::phase("cc_shadowing");
         let mut paste_fallback = false;
-        let mut paste_literal_probes: Vec<PathBuf> = Vec::new();
+        let mut paste_literal_probes: Vec<(PathBuf, bool)> = Vec::new();
+        let mut paste_unknown_probe_operand = false;
         let mut paste_fallback_validation = None;
         let (names, include_dir_digest, stamps, include_dir_mode, keyed_lookups) =
             match memo_shadowing {
                 Some((names, digest, stamps, lookups)) => {
                     (Some(names), digest, stamps, "resolved", Some(lookups))
+                }
+                None if paste_memo_accepted.is_some() => {
+                    let accepted = paste_memo_accepted.take().expect("checked above");
+                    paste_fallback_validation = Some(PendingPasteFallback {
+                        prefix_maps: prefix_maps.clone(),
+                        fallback_digest: accepted.fallback_digest,
+                        expansion_path_bound: None,
+                        watch: RefCell::new(accepted.watch),
+                    });
+                    (None, accepted.walked_digest, None, "walked", None)
                 }
                 None => {
                     let derived = match read_inputs.as_deref() {
@@ -12630,6 +13159,7 @@ impl CcCompiler {
                                     error.downcast_ref::<CcHeaderProbePasteUnresolved>()
                                 {
                                     paste_literal_probes = unresolved.literal_probes.clone();
+                                    paste_unknown_probe_operand = unresolved.unknown_probe_operand;
                                 }
                                 paste_fallback = true;
                                 None
@@ -12715,69 +13245,66 @@ impl CcCompiler {
             // directories: watch the parent of every literal probe and of
             // every read input. They are added late, so their stamps must
             // predate the reference time taken before the compile/expansion.
-            let cwd = parsed
-                .invocation_env
-                .cwd()
-                .context("cc invocation has no working directory")?;
-            let cwd = cc_lexical_normalize(cwd);
-            let mut extra: Vec<(PathBuf, usize)> = Vec::new();
-            // The compile working directory is the build output root, where
-            // parallel build tools write logs and objects while the key is
-            // computed. Header probes resolve against include directories and
-            // the directories of read inputs, not the process working
-            // directory, so it is never a probe base on its own. Read inputs
-            // generated directly in the build root keep their own directory
-            // as a probe base only through the include directories that name
-            // it explicitly.
-            let mut probe_bases: Vec<PathBuf> = Vec::new();
-            probe_bases.extend(cc_probe_dirs(parsed, &driver_dirs)?);
-            if let Some(inputs) = read_inputs.as_deref() {
-                for input in inputs {
-                    if let Some(parent) = absolutize_path(&cwd, input).parent() {
-                        let parent = cc_lexical_normalize(parent);
-                        if parent == cwd {
-                            continue;
-                        }
-                        probe_bases.push(parent.clone());
-                        extra.push((parent, 0));
-                    }
-                }
-            }
-            for probe in &paste_literal_probes {
-                if probe.is_absolute() {
-                    if let Some(parent) = probe.parent() {
-                        extra.push((cc_lexical_normalize(parent), 0));
-                    }
-                } else {
-                    for base in &probe_bases {
-                        if let Some(parent) = base.join(probe).parent() {
-                            extra.push((cc_lexical_normalize(parent), 0));
-                        }
-                    }
-                }
-            }
+            let paste_dirs = cc_paste_probe_dirs(
+                parsed,
+                &driver_dirs,
+                read_inputs.as_deref(),
+                &paste_literal_probes,
+            )?;
             // Full recursive watches: a pasted probe may name any path below
             // an include directory, so a depth cap would leave deeper targets
             // unwatched. The cap on watched directories fails closed instead.
-            let deep: Vec<(PathBuf, usize)> = cc_probe_dirs(parsed, &driver_dirs)?
-                .into_iter()
-                .map(|dir| (dir, usize::MAX))
+            let deep: Vec<(PathBuf, usize)> = paste_dirs
+                .deep
+                .iter()
+                .map(|dir| (dir.clone(), usize::MAX))
                 .collect();
-            watch.add_dirs(&deep, true);
+            let extra: Vec<(PathBuf, usize)> = paste_dirs
+                .extra
+                .iter()
+                .map(|dir| (dir.clone(), 0))
+                .collect();
+            watch.add_dirs(&deep, captured_discovery);
             watch.add_dirs(&extra, true);
             anyhow::ensure!(
                 watch.hold(),
                 "cc: an include probe directory changed before the paste fallback key"
             );
             pp_hash = cc_paste_fallback_digest(&read_digest, &fallback_expansion);
-            if let Some(pending) = self.pending_preprocess_memo.borrow_mut().as_mut() {
-                pending.preprocessed_hash = cc_memo_hash(&read_digest, self.key_path_bound.get());
+            let ignore = cc_paste_probe_ignore(parsed, ctx.cache_dir);
+            let probe_digest = if paste_unknown_probe_operand {
+                tracing::debug!(
+                    "cc: a pasted header probe has an operand the scan cannot locate; \
+                     keeping the paste fallback key without a probe-directory memo"
+                );
+                None
+            } else {
+                match cc_paste_probe_digest(&prefix_maps, &paste_dirs, &ignore) {
+                    Ok(digest) => Some(digest),
+                    Err(error) => {
+                        tracing::debug!("cc: paste fallback probe digest unavailable: {error:#}");
+                        None
+                    }
+                }
+            };
+            if let Some(probe_digest) = probe_digest {
+                let validation_digest = cc_paste_validation_digest(
+                    &include_dir_digest,
+                    &probe_digest,
+                    &prefix_maps,
+                    self.key_path_bound.get(),
+                );
+                if let Some(pending) = self.pending_preprocess_memo.borrow_mut().as_mut() {
+                    pending.preprocessed_hash = format!(
+                        "{CC_MEMO_PASTE_FALLBACK_PREFIX}{}@{validation_digest}",
+                        cc_memo_hash(&pp_hash, self.key_path_bound.get())
+                    );
+                }
             }
             paste_fallback_validation = Some(PendingPasteFallback {
                 prefix_maps: prefix_maps.clone(),
-                read_digest,
-                expansion_hash: fallback_expansion,
-                expansion_path_bound,
+                fallback_digest: pp_hash.clone(),
+                expansion_path_bound: Some(expansion_path_bound),
                 watch: RefCell::new(watch),
             });
         } else {
@@ -12822,8 +13349,15 @@ impl CcCompiler {
             path_bound_hasher = Some(companion);
         }
         if let Some(pending) = self.pending_preprocess_memo.borrow_mut().as_mut() {
-            pending.preprocessed_hash.push('@');
-            pending.preprocessed_hash.push_str(&include_dir_digest);
+            // A pasted-probe fallback memo already carries its validation
+            // digest after `@`; every other memo appends the include digest.
+            if !pending
+                .preprocessed_hash
+                .starts_with(CC_MEMO_PASTE_FALLBACK_PREFIX)
+            {
+                pending.preprocessed_hash.push('@');
+                pending.preprocessed_hash.push_str(&include_dir_digest);
+            }
         }
         let lookups = match (keyed_lookups, &names) {
             (None, Some(names)) => {

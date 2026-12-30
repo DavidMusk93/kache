@@ -8440,7 +8440,9 @@ fn cc_header_paste_resolved(text: &[u8]) -> bool {
     let scan = cc_header_probe_scan(text).unwrap();
     let aliases = cc_header_probe_aliases(std::iter::once(&scan));
     let macro_uses = cc_inline_macro_uses(std::iter::once(&scan));
-    cc_header_probe_pastes_are_resolved(std::iter::once(&scan), &macro_uses, &aliases).unwrap()
+    cc_header_probe_pastes_are_resolved(std::iter::once(&scan), &macro_uses, &aliases)
+        .unwrap()
+        .is_none()
 }
 
 fn assert_indirect_paste_resolved(text: &str) {
@@ -8857,8 +8859,9 @@ fi
     settle();
     assert_eq!(expansion_key(), first);
 
-    // The memo row has no proof, so a later run skips compile-first, rejects
-    // the memo and re-derives the same key through the expansion path.
+    // The memo row carries the paste fallback validation digest, so a later
+    // run reuses it while the probe directories hold; a probe target appearing
+    // invalidates the digest and re-derives the key through the expansion path.
     settle();
     let memo_hasher = new_hasher();
     let memo_start = crate::cache_key::stamp_clock_ns();
@@ -8887,8 +8890,8 @@ fi
         }
     }
     // A path-bound compile records the path-bound bit in its memo. The memo
-    // is still rejected for lacking an include proof, but the expansion
-    // fallback must keep the bit so a later run finds the compile-first key.
+    // is reused while its validation digest holds, and the key keeps the
+    // checkout roots so a later run finds the compile-first key.
     settle();
     let memo_hasher = new_hasher();
     let memo_start = crate::cache_key::stamp_clock_ns();
@@ -8905,7 +8908,259 @@ fi
     }
     assert!(
         compiler.include_dir_names_still_match(&parsed),
-        "a rejected path-bound paste memo must keep store revalidation holding"
+        "a reused path-bound paste memo must keep store revalidation holding"
+    );
+}
+
+/// A pasted-probe fallback memo hit must reuse the recorded validation digest
+/// without running `-E`; a probe-directory or read-header change must reject
+/// the memo and run the preprocessor again.
+#[cfg(unix)]
+#[test]
+fn paste_fallback_memo_hit_skips_preprocess_and_revalidates_probe_dirs() {
+    use kache_store::file_hash::FileHashCache;
+
+    let _lock = crate::test_support::process_state_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in [
+        "bin", "home", "tmp", "inc", "outside", "sysinc", "implicit", "cache",
+    ] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let header =
+        "#define CAT_(a, b) a##b\n#define CAT(a, b) CAT_(a, b)\n#define HAS(x) __has_include(x)\n";
+    let optional = root.join("outside/optional.h");
+    fs::write(
+        root.join("unit.c"),
+        format!(
+            "#include \"header.h\"\n#if CAT(H, AS)(\"{}\")\nint x;\n#endif\n",
+            optional.display()
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("inc/header.h"), header).unwrap();
+    let log_dir = tempfile::tempdir().unwrap();
+    let preprocess_log = log_dir.path().join("preprocess.log");
+    let script = format!(
+        r#"#!/bin/sh
+mode=compile
+out=unit.o
+dep=
+src=
+sysdir=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --version) printf 'fake clang 1.0\n'; exit 0 ;;
+        "-###") printf '"clang" "-cc1" "-internal-isystem" "implicit" "unit.c"\n' >&2; exit 0 ;;
+        -E) mode=preprocess ;;
+        -o) out=$2; shift ;;
+        -MF) dep=$2; shift ;;
+        -isystem) sysdir=$2; shift ;;
+        *.c) src=$1 ;;
+    esac
+    shift
+done
+if [ -n "$dep" ]; then
+    printf 'target: %s inc/header.h\n' "$src" > "$dep"
+fi
+if [ "$mode" = preprocess ]; then
+    printf 'E\n' >> '{log}'
+    printf 'int unit_token;\nint header_token;\n'
+    if [ -f '{probe}' ]; then printf 'int optional_token;\n'; fi
+else
+    printf 'obj' > "$out"
+fi
+"#,
+        log = preprocess_log.display(),
+        probe = optional.display()
+    );
+    kache_fs::testutil::write_executable(&root.join("bin/fake-cc"), &script);
+    let home = root.join("home");
+    let temp = root.join("tmp");
+    let env = InvocationEnv::from_parts(
+        [
+            ("PATH", "bin".into()),
+            ("HOME", home.as_os_str().to_owned()),
+            ("XDG_CACHE_HOME", root.join("cache").into_os_string()),
+            ("TMPDIR", temp.as_os_str().to_owned()),
+        ],
+        Some(root.clone()),
+        Some(home),
+        temp,
+    );
+    let compiler = CcCompiler::new().with_invocation_env(&env);
+    let argv = s(&[
+        "fake-cc", "-c", "unit.c", "-Iinc", "-isystem", "sysinc", "-o", "unit.o",
+    ]);
+    let parsed = compiler.parse(&argv).unwrap();
+    let cache = FileHashCache::open(&root.join("cache/index.db")).unwrap();
+    let new_hasher =
+        || crate::cache_key::FileHasher::from_cache_for(FileHashCache::Borrowed(cache.db()), &env);
+    let path_normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let key_with = |discovery| {
+        let hasher = new_hasher();
+        compiler.cache_key_with(
+            &parsed,
+            &KeyCtx {
+                invocation_env: &env,
+                file_hasher: &hasher,
+                path_normalizer: &path_normalizer,
+                cache_dir: &root.join("cache"),
+                key_salt: None,
+                key_env_vars: &[],
+                extra_inputs_digest: None,
+                build_script_inputs_digest: None,
+            },
+            discovery,
+        )
+    };
+    let preprocess_count = || {
+        fs::read_to_string(&preprocess_log)
+            .map(|text| text.lines().filter(|line| *line == "E").count())
+            .unwrap_or(0)
+    };
+    let settle = || {
+        crate::test_support::settle_writes(&[root.as_path()]);
+        let mut dirs = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            dirs.push(dir.clone());
+            if let Ok(read) = fs::read_dir(&dir) {
+                for entry in read.flatten() {
+                    if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                        stack.push(entry.path());
+                    }
+                }
+            }
+        }
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let now = crate::cache_key::stamp_clock_ns();
+            if dirs.iter().all(|dir| !cc_probe_dir_written_since(dir, now)) {
+                break;
+            }
+        }
+    };
+    let maps = cc_prefix_maps(&parsed, &[]);
+    let inputs = [root.join("unit.c"), root.join("inc/header.h")];
+    let mapped = inputs
+        .iter()
+        .map(|path| (cc_mapped_path(path, &maps), path.clone()))
+        .collect::<Vec<_>>();
+    let make_fingerprints = || {
+        let hasher = new_hasher();
+        hasher
+            .cc_preprocess_fingerprints(&mapped, &cc_prefix_maps_key(&maps), &|path| {
+                cc_mapped_content_hash(path, &maps)
+            })
+            .unwrap()
+    };
+    let captured_key = |path_bound: bool, start_ns: i64| -> Result<CcKeyOutcome> {
+        let hasher = new_hasher();
+        let mut hasher = hasher;
+        hasher.arm_too_new_guard(start_ns, 0);
+        compiler.cache_key_with(
+            &parsed,
+            &KeyCtx {
+                invocation_env: &env,
+                file_hasher: &hasher,
+                path_normalizer: &path_normalizer,
+                cache_dir: &root.join("cache"),
+                key_salt: None,
+                key_env_vars: &[],
+                extra_inputs_digest: None,
+                build_script_inputs_digest: None,
+            },
+            CcKeyDiscovery::Captured(CcCapturedInputs {
+                fingerprints: make_fingerprints(),
+                path_bound,
+                inputs_changed: false,
+            }),
+        )
+    };
+
+    // Record the paste fallback memo from a compile-first capture.
+    settle();
+    let capture_start = crate::cache_key::stamp_clock_ns();
+    let first = match captured_key(false, capture_start).unwrap() {
+        CcKeyOutcome::Key(key) => key,
+        CcKeyOutcome::Deferred(_) => panic!("a captured read set must produce a key"),
+    };
+    let after_capture = preprocess_count();
+    assert_eq!(
+        after_capture, 1,
+        "a compile-first paste fallback preprocesses once to prove the read set"
+    );
+    compiler.commit_preprocess_memo(&new_hasher());
+
+    // The memo hit must not run the preprocessor again.
+    match key_with(CcKeyDiscovery::Deferrable).unwrap() {
+        CcKeyOutcome::Key(key) => assert_eq!(key, first),
+        CcKeyOutcome::Deferred(_) => panic!("a recorded memo must not defer compile-first"),
+    }
+    assert_eq!(
+        preprocess_count(),
+        after_capture,
+        "a paste fallback memo hit must reuse its validation digest without -E"
+    );
+
+    // A probe target appearing changes the probe digest, rejects the memo and
+    // runs the preprocessor again.
+    fs::write(&optional, "#define OPTIONAL 1\n").unwrap();
+    settle();
+    match key_with(CcKeyDiscovery::Deferrable).unwrap() {
+        CcKeyOutcome::Key(key) => assert_ne!(key, first, "a probe target must change the key"),
+        CcKeyOutcome::Deferred(_) => panic!("a recorded memo must not defer compile-first"),
+    }
+    assert!(
+        preprocess_count() > after_capture,
+        "a probe directory change must reject the memo and preprocess"
+    );
+
+    // Restoring the probe tree hits the unchanged memo again without -E.
+    fs::remove_file(&optional).unwrap();
+    settle();
+    let before_hit = preprocess_count();
+    match key_with(CcKeyDiscovery::Deferrable).unwrap() {
+        CcKeyOutcome::Key(key) => assert_eq!(key, first),
+        CcKeyOutcome::Deferred(_) => panic!("a recorded memo must not defer compile-first"),
+    }
+    assert_eq!(
+        preprocess_count(),
+        before_hit,
+        "a restored probe tree must hit the memo without -E"
+    );
+
+    // A read header changing rejects the memo inputs and preprocesses again.
+    fs::write(
+        root.join("inc/header.h"),
+        format!("{header}#define CHANGED 1\n"),
+    )
+    .unwrap();
+    settle();
+    let before_change = preprocess_count();
+    match key_with(CcKeyDiscovery::Deferrable).unwrap() {
+        CcKeyOutcome::Key(key) => assert_ne!(key, first, "a read header must change the key"),
+        CcKeyOutcome::Deferred(_) => panic!("a recorded memo must not defer compile-first"),
+    }
+    assert!(
+        preprocess_count() > before_change,
+        "a changed read header must reject the memo and preprocess"
+    );
+
+    // Restoring the header hits the original memo without -E again.
+    fs::write(root.join("inc/header.h"), header).unwrap();
+    settle();
+    let before_restore = preprocess_count();
+    match key_with(CcKeyDiscovery::Deferrable).unwrap() {
+        CcKeyOutcome::Key(key) => assert_eq!(key, first),
+        CcKeyOutcome::Deferred(_) => panic!("a recorded memo must not defer compile-first"),
+    }
+    assert_eq!(
+        preprocess_count(),
+        before_restore,
+        "a restored header must hit the memo without -E"
     );
 }
 
